@@ -711,6 +711,27 @@ came from the DS checkout's .venv.
       ~1 in 2 parallel-job-list runs at the Web Rush prompt (NOTES 46) -- open, separate.
     - Also seen: cellSaveData's funcFixed gets ERR_NODATA with no save and the game shows "Bad Save Game Version".
 
+51. **QuarantineRoom freeze; SPU/SPURS efficiency survey; Demon's Souls fix 88 (2026-12-05).**
+    - A play session froze ~6 min in, at 01_Tower_080_QuarantineRoom (furthest so far). Not a crash: the
+      watchdog showed a JOBLIST (job 314DE, waiting for ring space) and a guard "still closed after 20 s", both
+      downstream. The likely root (from a symbolized host stack, not yet confirmed): a Wwise audio job
+      (B52870D3C055B007) looping in local store on the one SPU its chain may use, so the audio event manager stopped
+      draining its queue and the main thread retried sys_event_port_send -> EBUSY ~1 M times a second (744 MB of
+      log). An earlier run passed the same room, so it depends on timing or data. Open.
+    - The stall dump now lists every job-chain job running at that moment with its run time, descriptor, binary
+      and fingerprint (cellSpurs.c jc_run_enter), so the next freeze names its job.
+    - sys_event_port_send's "queue FULL -> EBUSY" line: the first 64, then one per power of two with the total
+      (PS3_EVT_FULL_LOG=1 = every one).
+    - Survey of Demon's Souls' SPU/SPURS speed-ups: nearly all shared-runtime ones are already in this runtime;
+      the big DS wins (native dispatcher, command-queue batching, hot cores) are DS-specific code. One shared one
+      was compiled out here: fix 88, the PPU reservation filter (the lifted lwarx never marked the line bitmap, so
+      every SPU write to an SPU-reserved line scanned every PPU context). tools/patch_lifted.py resv-filter now
+      patches the generated ppu_recomp.h as DS's lifted-code.patch does; PPU_RESV_FILTER=0 = the old scan (A/B).
+      Measured (tools/gameplay_route.sh, serial job lists, 2 runs each, interleaved): gameplay 28.4 / 28.5 fps on
+      vs 28.0 / 30.8 off -- no gain within noise (DS got +5.8 fps); kept, harmless. Next for speed: measure what
+      limits the frame here before optimizing SPURS (DS's critical-path delay method), then job-chain walker
+      thread reuse and cheaper per-job dispatch.
+
 ## Next steps
 
 1. On a PC without the power problem: rebuild with the recipe above. Lift the 29 KB job (re-dump it). Then see whether
