@@ -25647,6 +25647,42 @@
  #endif
      long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
      for (long i = 0; i < n; i++) {
+--- a/runtime/ppu/ppu_vmx.h
++++ b/runtime/ppu/ppu_vmx.h
+@@ -378,20 +378,28 @@
+ VMX_FUN(vmx_vrfip, ceilf(f), 1, 2)
+ VMX_FUN(vmx_vrfim, floorf(f), 1, 2)
+ 
+-/* int <-> float with a 2^uimm scale */
++/* int <-> float with a 2^uimm scale. The scale is a power-of-two constant built from its bits (uimm is 0..31, so
++ * 2^-31..2^31 are normal floats) and the multiply is exact: the same result as ldexpf, whose MSVC CRT version
++ * (frexp/ldexp through _decomp/_set_exp, saving and restoring the FP status) was ~14% of The Amazing Spider-Man's
++ * main thread. VMX_LDEXP=1 at build time keeps ldexpf. */
++#ifndef VMX_LDEXP
++VMX_INL float vmx_pow2f(int e) { union { uint32_t u; float f; } c; c.u = (uint32_t)(127 + e) << 23; return c.f; }
++#else
++VMX_INL float vmx_pow2f(int e) { return ldexpf(1.0f, e); }
++#endif
+ VMX_INL void vmx_vcfux(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+-    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
++    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u((float)vmx_w(b, i) * vmx_pow2f(-(int)uimm))); VMX_OUT; }
+ VMX_INL void vmx_vcfsx(VMX_D, VMX_B, unsigned uimm) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+-    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u(ldexpf((float)(int32_t)vmx_w(b, i), -(int)uimm))); VMX_OUT; }
++    for (int i = 0; i < 4; i++) vmx_sw(r, i, vmx_u((float)(int32_t)vmx_w(b, i) * vmx_pow2f(-(int)uimm))); VMX_OUT; }
+ VMX_INL void vmx_vctsxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+-    for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * ldexpf(1.0f, (int)uimm); int32_t v;
++    for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * vmx_pow2f((int)uimm); int32_t v;
+         if (f != f) v = 0;
+         else if (f < -2147483648.0f) { v = INT32_MIN; *vscr |= VMX_SAT; }
+         else if (f >= 2147483648.0f) { v = INT32_MAX; *vscr |= VMX_SAT; }
+         else v = (int32_t)f;
+         vmx_sw(r, i, (uint32_t)v); } VMX_OUT; }
+ VMX_INL void vmx_vctuxs(VMX_D, VMX_B, unsigned uimm, uint32_t* vscr) { const uint8_t* b = (const uint8_t*)b_; uint8_t r[16];
+-    for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * ldexpf(1.0f, (int)uimm); uint32_t v;
++    for (int i = 0; i < 4; i++) { float f = vmx_f(vmx_w(b, i)) * vmx_pow2f((int)uimm); uint32_t v;
+         if (f != f) v = 0;
+         else if (f < 0.0f) { v = 0; *vscr |= VMX_SAT; }
+         else if (f >= 4294967296.0f) { v = 0xFFFFFFFFu; *vscr |= VMX_SAT; }
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
 @@ -47,6 +47,7 @@
