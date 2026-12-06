@@ -8,6 +8,8 @@
 # SURF_AT: script seconds at which every surface drawn that frame is dumped (LD_PRESENT_SURF_DUMP).
 # FD_MENUS_ONLY=1 (perf runs; render plan 0b): frame dumps only until the main menu -- the gate file
 # $O/fdgate (LD_FRAME_DUMP_GATE) exists from launch and is deleted there. Unset: dumps all run long, as before.
+# Saves go to $O/gamedata (empty each run, so the route always plays New Game and never touches the player's saves);
+# pass PS3_GAMEDATA_ROOT=... to use another.
 # The R1 stall of NOTES 46 hits about every other run with parallel job lists; SPURS_JOBLIST_PAR=1 avoids it.
 R="$(cd "$(dirname "$0")/.." && pwd)"
 TAG=$1; SECS=$2; shift 2
@@ -22,7 +24,7 @@ PADSCRIPT="190:0x0001,190.5:0x0001,191:0x0001,191.5:0x0001,192:0x0001,192.5:0x00
 (cd $R && tools/run_proton.sh "$SECS" \
    PS3_FS_HIDE=ActivisionIntro.usm,BeenoxIntro.usm,ColumbiaIntro.usm,Intro.usm,MarvelIntro.usm \
    "PAD_FILE=$(W "$PF")" "PAD_SCRIPT=$PADSCRIPT" "PAD_STICK_SEQ=300:2000:128,0,128,128" "LD_PRESENT_SURF_DUMP=$(W "$O/sd")" "LD_PRESENT_SURF_GATE=$(W "$O/gate")" "LD_FRAME_DUMP=$(W "$O/fd")" LD_FRAME_DUMP_EVERY=$EVERY LD_FRAME_DUMP_FROM=$FROM \
-   "${FDGATE[@]}" "$@" > "$O/runner.txt" 2>&1) &
+   "PS3_GAMEDATA_ROOT=$(W "$O/gamedata")" "${FDGATE[@]}" "$@" > "$O/runner.txt" 2>&1) &
 RUNNER=$!
 put() { # wait until the file is consumed (empty), then write the next command
   for ((k = 0; k < 60; k++)); do [ -s "$PF" ] || break; sleep 0.05; done

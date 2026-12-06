@@ -848,11 +848,31 @@ came from the DS checkout's .venv.
       at the last checkpoint (01_Tower_040_Lab in the test) without the intro rooms.
     - Saves live in gamedata/dev_hdd0/home/00000001/savedata/BLUS30828SM2012_SAVE (gitignored).
     - tools/gameplay_route.sh accepts the main menu as well as the old dialog (save_dialog_rows.py also measures the
-      menu's black top band and prompt bar). It drives New Game, so delete or move the save first to replay the
-      intro route from the start.
+      menu's black top band and prompt bar). Its runs save to recordings/smear/<TAG>/gamedata (PS3_GAMEDATA_ROOT),
+      empty each run, so the route always plays New Game and never touches the player's saves.
     - tools/run_proton.sh now turns the two flip settings on by default (GCM_FLIP_VSYNC_IMMEDIATE=1,
       GCM_FIFO_CATCHUP_BYTES=0x1000000) after the user's TV play-test: title to QuarantineRoom in 4.5 min, mostly
       55-60 fps, 32-49 in the Lab / PathSeparation rooms, no asserts or stalls.
+
+55. **Higher internal resolution and picture options (2026-12-06, headless, Lab scene from a save).**
+    - LD_RES_SCALE (the runtime's internal resolution scale, DS fixes 74/108) works on this game: 1.5x, 2x, 3x
+      (3840x2160) and 4x (5120x2880) all render the Lab correctly (frames checked: the suit weave and edges sharp,
+      post effects in place), no device errors. fps unchanged (~31: the SPU jobs bound the frame); GPU busy 13% at 1x,
+      26% at 3x, 37% at 4x on the test PC, so 3x leaves room for 60 fps. Seen once per run, harmless so far: a 140x79
+      colour target below the 128 px scale floor drawn while a scaled zeta is bound ("[res-scale] colour 140x79").
+    - The Demon's Souls recomp's picture options (its fix 217, D3D12 part) are ported: libs/video/rsx_post_fx.h,
+      third_party/smaa/smaa_hlsl.h (+ gen_smaa_hlsl.py), ld_post_apply / ld_smaa in rsx_live_draw.c, hooked into
+      rsx_live_draw_present after the window follow; the post pass runs at the presented surface's own (scaled) size,
+      then the usual copy / box / bilinear into the window. PS3_AA=fxaa|smaa, PS3_SHARPEN, PS3_VIBRANCE,
+      PS3_CONTRAST, PS3_LUT(_PRESET/_STRENGTH), PS3_VIGNETTE, PS3_GRAIN, PS3_DISPLAY_GAMMA (+ LD_TITLE_GAMMA=1),
+      PS3_ANISO (= LD_ANISO). Barriers go through ld_rb, SRV copies through srv_cpu_src (this renderer's dedupe and
+      state-check rules). LD_PRESENT_DUMP=<prefix> LD_PRESENT_DUMP_AT=<frames> dumps the presented surface and the
+      swap chain image (test only). Ported by one agent, reviewed by two (no defects); tested in game:
+      * all off: the swap chain image is byte-identical to the presented surface (2 frames);
+      * FXAA: ~4% of values change (edges), SMAA ~1.2% (edges only; the stair steps on the suit outline smoothed);
+      * all filters (SMAA, sharpen 0.6, vibrance 0.5, contrast 1.2, film LUT, vignette 0.7): whole image graded;
+      * SMAA at 2x: smooth edges after the downsample; fps the same in every case (~31.5).
+    - The game draws its own FXAA in its post shaders; PS3_AA adds ours on top.
 
 ## Next steps
 
