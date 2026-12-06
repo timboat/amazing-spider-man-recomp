@@ -732,6 +732,57 @@ came from the DS checkout's .venv.
       limits the frame here before optimizing SPURS (DS's critical-path delay method), then job-chain walker
       thread reuse and cheaper per-job dispatch.
 
+52. **What limits the frame in gameplay; the parallel JOBLIST crash fixed (2026-12-06, headless, TV off).**
+    - Headless with the TV off works with LD_PRESENT_INTERVAL=0. With LD_PRESENT_LOG set, the "gpu" lines go to
+      that log, so tools/run_proton.sh's power guard prints "no gpu line" and continues (warm ~950 ms there).
+    - Route: tools/gameplay_route.sh, pacing from LD_PRESENT_LOG per 10 s window, per-thread CPU from /proc.
+      Gameplay ranges 13-58 fps. The slow part is the Web Rush and jump rooms right after the cutscene skip:
+      ~3000 draws a frame (the walk with the woman ~900-1500, the red room ~570).
+    - Serial job lists (SPURS_JOBLIST_PAR=1): heavy rooms 13-16 fps, set by the 314DE command-buffer jobs running
+      one at a time (~3100 a frame x ~0.02 ms; the three walker threads together ~100% of one core).
+    - Parallel lists (default): ~24 fps there. Per frame: PPU before the flip ~3 ms, flip request -> drain reaches
+      it ~24 ms, flip done ~13 ms later. Render thread ~70% busy, idle during that wait.
+    - Two causes of that wait:
+      * VSYNC flips complete on the next 60 Hz tick, so ~27 ms of work rounds up to 33 or 50 ms.
+      * The drain stops at a flip only while less than 64 KB is queued behind it (GCM_FIFO_CATCHUP_BYTES).
+        This game always has its next frame queued (up to ~480 KB), so half of all flips -- even in the menus --
+        were drained past. The drain ran ~30 ms into the next frame before that flip was presented and
+        completed, and every other frame waited for it ([fifo-catchup] counts these every 2000 flips).
+    - New knob GCM_FIFO_CATCHUP_BYTES=<bytes> (default 64 KB as before). Heavy-room means over ~8 windows each:
+      default ~25-27 fps; GCM_FLIP_VSYNC_IMMEDIATE=1 27.9; both (catch-up 16 MB + immediate) 28.2. Both together
+      remove the long completion waits (90th percentile 31 ms -> 0.8 ms). The second heavy room goes ~28 -> ~31
+      fps; lighter rooms unchanged. Off by default until a play-test on the TV (NOTES 39-44 history of flip
+      timing and exposure).
+    - Delay probes (PS3_BURN_FLIP_US, PS3_BURN_DRAIN_US, PS3_BURN_JOB_NS + PS3_BURN_JOB_FP; ps3_ftrace.h, off unless
+      set):
+      * +2 ms per frame in the drain: no change -- it was absorbed by the flip wait.
+      * +2 ms on the PPU at each flip request: ~-1 fps, within noise.
+      * +5 us per 314DE job: changed the scripted route's path, so no reading.
+      * LD_RES_SCALE=2 broke the closed-loop menus (frame dump size), so no reading.
+    - With both flip knobs on, the render thread is ~88% busy in the heavy rooms: it is the next limit (~29 ms of
+      CPU a frame at 3000 draws, ~10 us a draw). perf (cpu-clock:u, 40 s):
+      * vertex fetch/convert ~23% (rsx_vertex_fetch_tiled, fetch_batches_hoisted, remap, copies);
+      * Wine/vkd3d/driver 17%;
+      * per-draw submit (sink_end_impl) 11%;
+      * FIFO decode + method dispatch ~22%;
+      * get_pso ~4%, texture hashing ~3%;
+      * the test's frame dumps ~4%.
+      The skinned vertices are rebuilt by SPU jobs every frame, so the vertex work cannot be cached; moving that
+      conversion to the GPU (raw big-endian buffers decoded in the vertex shader) is the big remaining lever.
+    - **Parallel JOBLIST crash fixed** (image 114/155, job 3F3879F19B9F5BA9, heqi 0xD180, NOTES 46-47; ~1 run in 2
+      before):
+      * Cause: a list thread claimed an index, then waited for an SPU number. The pool is not fair (the thread
+        that releases a number usually takes it back), so later indices of the same list ran first, many job
+        lengths early. [jl-starve] counted 65,536+ starts more than 12 behind the list in one run, the last one on
+        the chain that then asserted.
+      * Fix: jl_work takes the SPU number first, then the index (SPURS_JL_ACQUIRE_FIRST, default 1; 0 = old; not
+        with SPURS_RSX_SHARE>1).
+      * Result: 18-21 [jl-starve] per run (host preemption only). Asserts: 3 of 6 parallel runs before; 0 of 5
+        after (ord_a, cu, cu_vsi, perf_r, perf_r2); 2 in the A/B run with =0. fps unchanged.
+      * Why the late start breaks the job (the game reusing the parameter record of a job that has not read it
+        yet) is inferred from the lifted code (the bad EA comes from word +56 of the job's input record), not
+        traced.
+
 ## Next steps
 
 1. On a PC without the power problem: rebuild with the recipe above. Lift the 29 KB job (re-dump it). Then see whether

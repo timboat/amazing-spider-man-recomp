@@ -1,4 +1,29 @@
---- a/include/ps3emu/ps3_getenv.h
+--- a/include/ps3emu/ps3_ftrace.h
++++ b/include/ps3emu/ps3_ftrace.h
+@@ -96,6 +96,22 @@
+ #endif
+ }
+ 
++/* Critical-path profiling (Spider-Man NOTES 52, the Demon's Souls burn method): spin this many microseconds on the
++ * calling thread. PS3_BURN_FLIP_US (the PPU at each flip request), PS3_BURN_DRAIN_US (the FIFO drain at each flip
++ * it reaches) and PS3_BURN_JOB_NS (+ PS3_BURN_JOB_FP=<fingerprint hex>, default every job: each SPURS job) add a
++ * fixed amount of work to one part of the frame; the change in frame time per unit added says how much of the
++ * frame that part sets. Off unless set. */
++static inline void ps3_burn_ns(uint64_t ns)
++{
++    const uint64_t end = ps3_ft_now() + ns;
++    while (ps3_ft_now() < end) { }
++}
++static inline uint64_t ps3_burn_env_ns(const char* name, double scale, int* inited, uint64_t* v)
++{
++    if (!*inited) { const char* e = getenv(name); *v = e ? (uint64_t)(atof(e) * scale) : 0; *inited = 1; }
++    return *v;
++}
++
+ static inline void ps3_ft_dump(void)
+ {
+     ps3_ft_state* s = &g_ps3_ft;
+--- /dev/null
 +++ b/include/ps3emu/ps3_getenv.h
 @@ -0,0 +1,22 @@
 +/* Force-included into the runtime (project/CMakeLists.txt DS_GETENV_CACHE): every getenv() goes through
@@ -227,10 +252,11 @@
  }
  
  /* ---------------------------------------------------------------------------
-@@ -2515,6 +2528,157 @@
+@@ -2515,7 +2528,186 @@
      JH_SIZE          = 0x30,
  };
  
+-static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
 +/* ---------------------------------------------------------------------------
 + * SPU numbers for jobs (kernel LS 0x1C8, cellSpursGetCurrentSpuId)
 + *
@@ -382,10 +408,47 @@
 +#endif
 +}
 +
- static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
++/* JOBLIST start order (Spider-Man NOTES 52). A parallel list thread used to claim an index first and only then
++ * wait for an SPU number; the pool is not fair (a releasing thread usually retakes its own number), so a claimed
++ * index could wait many job lengths while later indices of the same list started and finished. On hardware an
++ * SPU grabs a few entries at a time and runs them, so start order stays close to index order. The suspected
++ * effect: job 3F3879F1 (image 114/155) reading a parameter record the game had already reused -> heqi 0xD180.
++ * t_jl_max / t_jl_idx: set by jl_work for the job it runs; the check after the acquire logs [jl-starve] when an
++ * index starts more than 12 behind the furthest one started (about the hardware window: 3 SPUs x maxGrab 4). */
++static _Thread_local volatile long* t_jl_max;
++static _Thread_local long t_jl_idx;
++static _Thread_local u32 t_jl_desc;
++#define JC_SPU_NOT_TAKEN (-1000)
++static void jl_note_start(void)
++{
++    volatile long* m = t_jl_max;
++    if (!m) return;
++    const long i = t_jl_idx;
++    long cur = *m;
++    while (i > cur) { const long was = _InterlockedCompareExchange(m, i, cur); if (was == cur) break; cur = was; }
++    if (cur > i + 12) {
++        static volatile long n;
++        const long k = _InterlockedIncrement(&n);
++        if (k <= 20 || (k & (k - 1)) == 0)
++            fprintf(stderr, "[jl-starve] #%ld: list index %ld started after index %ld (desc 0x%08X, chain 0x%08X)\n",
++                    k, i, cur, t_jl_desc, s_cur_jc);
++    }
++}
++static void jc_run_one_job_pre(u32 job_ea, int idx, u32 size_desc, int pre_spu);
++static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc) { jc_run_one_job_pre(job_ea, idx, size_desc, JC_SPU_NOT_TAKEN); }
++static void jc_run_one_job_pre(u32 job_ea, int idx, u32 size_desc, int pre_spu)
  {
      u64 ea_bin_raw = vm_read64(job_ea + JH_EA_BINARY);
-@@ -2548,8 +2712,236 @@
+     u32 ea_bin     = (u32)(ea_bin_raw & ~7ull);          /* low 3 bits = flags */
+@@ -2539,6 +2731,7 @@
+         if (PS3_LOG_FIRST(_b, 4))
+             printf("[cellSpurs]   job[%d]: implausible binary (ea=0x%08X size=%u) -- skipped\n",
+                    idx, ea_bin, size_bin);
++        if (pre_spu != JC_SPU_NOT_TAKEN) jc_spu_release(pre_spu);
+         return;
+     }
+     /* A jobchain job is NOT a SPURS task: Sony's jm2 stages the whole working
+@@ -2548,8 +2741,247 @@
       * DMA traffic at all. spu_workload_dispatch_job reproduces jm2's staging.
       * Synchronous by design: a job runs to completion, and the chain's own
       * NEXT/CALL/RET commands are what order them. */
@@ -394,7 +457,8 @@
 +        extern uint64_t spu_workload_job_fingerprint(const uint8_t*, uint32_t);
 +        share = job_share_family(spu_workload_job_fingerprint(vm_base + ea_bin, size_bin));
 +    }
-+    const int spu = jc_spu_acquire(share);
++    const int spu = pre_spu != JC_SPU_NOT_TAKEN ? pre_spu : jc_spu_acquire(share);
++    jl_note_start();
 +    const int run_slot = jc_run_enter(job_ea, ea_bin, size_bin);
      spu_workload_dispatch_job(vm_base + ea_bin, size_bin, job_ea, size_desc);
 +    jc_run_leave(run_slot);
@@ -419,6 +483,7 @@
 +    u32 jc_ea, base, sz, n; int idx0;
 +    volatile long next, done, helpers_left;
 +    long active;   /* helpers that picked this task and may still touch it (under s_jl_lock) */
++    volatile long max_started;   /* furthest index started (jl_note_start) */
 +} jl_task;
 +#define JL_HELPERS 15
 +static SRWLOCK s_jl_lock = SRWLOCK_INIT;
@@ -466,9 +531,16 @@
 +{
 +    { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = t->jc_ea; }
 +    s_cur_jc = t->jc_ea;
++    /* SPURS_JL_ACQUIRE_FIRST (default 1; 0 = the old claim-then-acquire): take the SPU number, then the index,
++     * so no thread holds an index while it waits for a number and lists start in index order. Not with
++     * SPURS_RSX_SHARE (the share decision needs the job's binary, i.e. the index, first). */
++    static int acq_first = -1;
++    if (acq_first < 0) { const char* e = getenv("SPURS_JL_ACQUIRE_FIRST"); acq_first = !(e && e[0] == '0'); }
++    const int af = acq_first && jc_share_m() < 2;
 +    for (;;) {
++        const int pre = af ? jc_spu_acquire(0) : JC_SPU_NOT_TAKEN;
 +        const long i = _InterlockedIncrement(&t->next) - 1;
-+        if (i >= (long)t->n) break;
++        if (i >= (long)t->n) { if (af) jc_spu_release(pre); break; }
 +        if (t_jl_helper_id) {
 +            const u32 d = t->base + (u32)i * t->sz;   /* stall dump: which job is running */
 +            s_jl_hs[t_jl_helper_id].desc = d;
@@ -476,7 +548,9 @@
 +            s_jl_hs[t_jl_helper_id].size_bin = ((vm_read32(d + JH_SIZE_BINARY) >> 16) & 0xFFFFu) << 4;
 +            s_jl_hs[t_jl_helper_id].job = i; s_jl_hs[t_jl_helper_id].phase = 2;
 +        }
-+        jc_run_one_job(t->base + (u32)i * t->sz, t->idx0 + (int)i, t->sz);
++        t_jl_max = &t->max_started; t_jl_idx = i; t_jl_desc = t->base + (u32)i * t->sz;
++        jc_run_one_job_pre(t->base + (u32)i * t->sz, t->idx0 + (int)i, t->sz, pre);
++        t_jl_max = NULL;
 +        if (t_jl_helper_id) s_jl_hs[t_jl_helper_id].phase = 3;
 +        jc_signal_done(t->jc_ea, t->idx0 + (int)i);
 +        if (_InterlockedIncrement(&t->done) == (long)t->n) {
@@ -622,7 +696,7 @@
  
  /* Walk one chain's command stream. Bounded: a malformed or self-looping stream
   * must not spin a host thread forever. */
-@@ -2582,7 +2974,32 @@
+@@ -2582,7 +3014,32 @@
      u32 pending;     /* notifications received, not yet consumed        */
      u32 auto_reset;
      int active;
@@ -655,7 +729,7 @@
  
  static int jg_find(u32 ea)
  {
-@@ -2591,6 +3008,157 @@
+@@ -2591,6 +3048,157 @@
      return -1;
  }
  
@@ -813,7 +887,7 @@
  /* cellSpursJobGuardInitialize(CellSpursJobChain* jobChain,
   *                             CellSpursJobGuard* jobGuard,
   *                             u32 notifyCount, u8 requestSpuCount, u8 autoReset)
-@@ -2600,14 +3168,16 @@
+@@ -2600,14 +3208,16 @@
  s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
                                  u32 request_spu_count, u32 auto_reset)
  {
@@ -832,7 +906,7 @@
  
      s_jobguards[i].ea         = ea;
      s_jobguards[i].count      = notify_count;
-@@ -2615,11 +3185,16 @@
+@@ -2615,11 +3225,16 @@
      s_jobguards[i].pending    = 0;
      s_jobguards[i].auto_reset = auto_reset;
      s_jobguards[i].active     = 1;
@@ -849,7 +923,7 @@
  
      printf("[cellSpurs] JobGuardInitialize(guard=0x%08X chain=0x%08X notify=%u "
             "autoReset=%u)\n", ea, (u32)jc_ea, notify_count, auto_reset);
-@@ -2630,11 +3205,17 @@
+@@ -2630,11 +3245,17 @@
  s32 cellSpursJobGuardNotify(u64 guard_ea)
  {
      u32 ea = (u32)guard_ea;
@@ -867,7 +941,7 @@
      /* Count notifications as CREDITS rather than decrementing to a floor of
       * zero. The guard used to reload its count at the moment the walker
       * OBSERVED zero, which threw away any notify that arrived while the job
-@@ -2645,8 +3226,25 @@
+@@ -2645,8 +3266,25 @@
                      ? 0u : s_jobguards[i].reset - s_jobguards[i].pending;
        s_jobguards[i].count = remaining;
        vm_write32(ea, remaining); }
@@ -895,7 +969,7 @@
            printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
                   ea, s_jobguards[i].count); }
      return CELL_OK;
-@@ -2656,10 +3254,13 @@
+@@ -2656,10 +3294,13 @@
  s32 cellSpursJobGuardReset(u64 guard_ea)
  {
      u32 ea = (u32)guard_ea;
@@ -910,7 +984,7 @@
      return CELL_OK;
  }
  
-@@ -2667,28 +3268,561 @@
+@@ -2667,28 +3308,561 @@
   * chain then gives up this pass rather than spinning the walker thread
   * forever). An unknown guard opens immediately -- a chain guarded by something
   * we never saw initialised must not deadlock the walker. */
@@ -1477,7 +1551,7 @@
  }
  
  /* Tell the application a lap of chain work is done.
-@@ -2787,8 +3921,10 @@
+@@ -2787,8 +3961,10 @@
      }
  }
  
@@ -1488,7 +1562,7 @@
      u32 pc = entry_ea, ret_pc = 0;
      int jobs = 0;
      /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
-@@ -2799,14 +3935,38 @@
+@@ -2799,14 +3975,38 @@
       * a malformed chain is spinning through commands WITHOUT running a job, so
       * count that instead and reset it whenever real work happens. */
      int idle = 0;
@@ -1528,7 +1602,7 @@
              int idx = jobs++;
              jc_run_one_job((u32)(cmd & ~7ull), idx, size_desc);
              idle = 0;                    /* real work: the chain is healthy */
-@@ -2839,7 +3999,17 @@
+@@ -2839,7 +4039,17 @@
          }
          if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
              u32 g_ea = (u32)(cmd & ~127ull);
@@ -1547,7 +1621,7 @@
              pc += 8; continue;
          }
          if (op == 6) {                                    /* JOBLIST */
-@@ -2856,9 +4026,12 @@
+@@ -2856,9 +4066,12 @@
                if (PS3_LOG_FIRST(_n, 8))
                    printf("[cellSpurs] chain 0x%08X: JOBLIST @0x%08X n=%u size=%u base=0x%08X\n",
                           jc_ea, jl, n, sz, base); }
@@ -1562,7 +1636,7 @@
                      int idx = jobs++;
                      jc_run_one_job(base + i * sz, idx, sz);
                      jc_signal_done(jc_ea, idx);
-@@ -2876,6 +4049,48 @@
+@@ -2876,6 +4089,48 @@
             jc_ea, jobs);
  }
  
@@ -1611,7 +1685,7 @@
  static DWORD WINAPI jc_thread(LPVOID p)
  {
      int slot = (int)(intptr_t)p;
-@@ -2887,12 +4102,7 @@
+@@ -2887,12 +4142,7 @@
       * Confirms timing-vs-never before committing to the async rewrite. */
      { const char* d = getenv("SPURS_JC_DELAY");
        if (d && *d) Sleep((unsigned)atoi(d)); }
@@ -1625,7 +1699,7 @@
      return 0;
  }
  
-@@ -2914,21 +4124,40 @@
+@@ -2914,21 +4164,40 @@
      static int s_off = -1;
      if (s_off < 0) s_off = getenv("PS3_NO_JOBCHAIN") ? 1 : 0;
  
@@ -1668,7 +1742,7 @@
          return CELL_OK;
      }
      printf("[cellSpurs] %s(jc=0x%08X) -- UNKNOWN chain (no Create seen)\n", who, (u32)jc_ea);
-@@ -2940,6 +4169,87 @@
+@@ -2940,6 +4209,87 @@
      return jc_start(jc_ea, "RunJobChain");
  }
  
@@ -2613,7 +2687,16 @@
              park_off = 0;
  
          if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
-@@ -2618,17 +3139,10 @@
+@@ -2606,6 +3127,8 @@
+                                ps3_ft_span(PS3_FT_FLIP_FIFO, 0, w & 7u, 0, t, t); }
+             if ((w & 0xFFFFFF00u) == GCM_FLIP_MARKER) {
+                 ps3_perf_note("flipexec %u", w & 7u);
++                { static int bi; static uint64_t bns;
++                  if (ps3_burn_env_ns("PS3_BURN_DRAIN_US", 1000.0, &bi, &bns)) ps3_burn_ns(bns); }
+                 /* Queued by _cellGcmSetFlipCommand, which already did the
+                  * guest-visible half of the request. */
+                 gcm_set_current_display_buffer(w & 7u);
+@@ -2618,17 +3141,10 @@
                   * executes the flip, not at the next vblank. Completing it only on the 60 Hz beat
                   * added a vblank to every frame: Demon's Souls (mode 2, paced by its own vblank
                   * handler) ran at exactly half the beat, 31 fps, with every thread idle.
@@ -2635,7 +2718,23 @@
              } else {
                  cellGcmSetFlipCommand(w & 0xFFu);
              }
-@@ -2651,11 +3165,11 @@
+@@ -2646,16 +3162,25 @@
+              * 3 MB ring at boot, wraps, and a walker stopping at every flip
+              * then crawled ~1 KB a tick while the title wrote over the
+              * commands ahead of it. */
+-            if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)
+-                { why = "flip"; break; }
++            /* GCM_FIFO_CATCHUP_BYTES=<bytes> overrides the threshold (The Amazing Spider-Man NOTES 52: its heavy rooms
++             * queue more than 64 KB of the next frame behind a flip, so the drain ran ~30 ms into that frame before
++             * the flip was presented and completed, and every other frame waited for it). */
++            { static u32 cu; if (!cu) { const char* e = getenv("GCM_FIFO_CATCHUP_BYTES");
++                                          cu = e && strtoul(e, NULL, 0) ? (u32)strtoul(e, NULL, 0) : GCM_FIFO_CATCHUP_BYTES; }
++            const u32 bl = gcm_fifo_backlog(put, s_fifo_getoff);
++            { static unsigned nf, np; static u32 mx; nf++; if (bl >= cu) { np++; if (bl > mx) mx = bl; }
++              if (nf % 2000u == 0) { fprintf(stderr, "[fifo-catchup] %u of the last 2000 flips drained on past (backlog >= %u, max %u)\n", np, cu, mx);
++                                     np = 0; mx = 0; } }
++            if (bl < cu)
++                { why = "flip"; break; } }
              continue;
          }
  
@@ -2651,7 +2750,7 @@
                if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("JUMP", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-JUMP", &s_fifo_getoff, put); break; }
                /* A JUMP to its own address is the "park the RSX here" idiom:
                 * the title leaves it at the write head so the GPU stops if it
-@@ -2665,6 +3179,7 @@
+@@ -2665,6 +3190,7 @@
                 * CPU the guest needs. Stop this pass instead; the next one
                 * re-reads the word, so a patched jump is still followed. */
                if (tgt == s_fifo_getoff) {
@@ -2659,7 +2758,7 @@
                    /* Parked. If the title has meanwhile moved `put` somewhere
                     * else, it has switched to its other segment and left this
                     * park standing -- it only patches a park when it reuses that
-@@ -2702,6 +3217,7 @@
+@@ -2702,6 +3228,7 @@
                    }
                    why = "parked";
                    s_park_pass = 1;
@@ -2667,7 +2766,7 @@
                    break;
                }
                if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
-@@ -2716,20 +3232,42 @@
+@@ -2716,20 +3243,42 @@
          }
          if ((w & 3) == 2) {                    /* CALL: offset | 2 */
              { u32 tgt = w & 0x1FFFFFFCu;
@@ -2714,7 +2813,7 @@
              /* GCM_SUBCH_LOG=<n>: the first <n> method headers on any non-zero
               * subchannel, wherever they are routed afterwards. */
              { static int sl = -1; if (sl < 0) { const char* e = getenv("GCM_SUBCH_LOG"); sl = e ? atoi(e) : 0; }
-@@ -2860,7 +3398,7 @@
+@@ -2860,7 +3409,7 @@
                      const u32 sb = subch << 13;
                      for (u32 i = 0; i < count; ) {
                          u32 j = i;
@@ -2723,7 +2822,7 @@
                          else if (!gcm_3d_acts(method)) j = count;
                          if (j > i) {
                              g_gcm_live_method_run(sb, type == 0 ? method + i * 4 : method, type == 0, src + i, j - i);
-@@ -2895,7 +3433,7 @@
+@@ -2895,7 +3444,7 @@
                      const u32 sb = subch << 13;
                      for (u32 i = 0; i < count; ) {
                          u32 j = i;
@@ -2732,7 +2831,7 @@
                          else if (!gcm_3d_acts(method)) j = count;
                          if (j > i) {
                              rsx_draw_engine_method_run(sb, type == 0 ? method + i * 4 : method, type == 0, src + i, j - i);
-@@ -3082,6 +3620,18 @@
+@@ -3082,6 +3631,18 @@
              s_fifo_getoff += 4 + count * 4;
              continue;
          }
@@ -2751,7 +2850,7 @@
          { static int _uw = 0; if (PS3_LOG_FIRST(_uw, 16) && getenv("RTT_DUMP"))
              fprintf(stderr, "[FIFOUW] unknown word 0x%08X at getoff 0x%X\n", w, s_fifo_getoff); }
          s_fifo_getoff += 4;                    /* unknown word: skip */
-@@ -3149,13 +3699,38 @@
+@@ -3149,13 +3710,38 @@
       * ring start, and the resync dropped them: inFAMOUS 2 stopped presenting
       * for good that way in about one New Marais run in five ("stuck-get" at a
       * self-jump with no "jump-park" before it). */
@@ -2795,7 +2894,15 @@
  
      /* Publish progress: get chases put; ref advances at most ONE queued fence
       * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
-@@ -3527,6 +4102,9 @@
+@@ -3504,6 +4090,7 @@
+ 
+ 
+     ps3_perf_note("flipreq %u %d", bufferId, in_fifo);
++    { static int bi; static uint64_t bns; if (ps3_burn_env_ns("PS3_BURN_FLIP_US", 1000.0, &bi, &bns)) ps3_burn_ns(bns); }
+     /* in_fifo: 1 = the flip sits in the command stream as a GCM_FLIP_MARKER, and the drain does this half
+      * when it reaches it (see the 0xFEAD case); 2 = queued at the write head (fix 136, gcm_vflip_fire). */
+     if (!in_fifo) {
+@@ -3527,6 +4114,9 @@
      s_flip_status = CELL_GCM_FLIP_STATUS_WAITING;
      s_flip_req_seq++;
      FLIP_UNLOCK();
@@ -2805,7 +2912,7 @@
      s_last_flip_time = get_timestamp_ns();
      if (PS3_FT_ON()) { const uint64_t t = ps3_ft_now();
                         ps3_ft_span(PS3_FT_FLIP_REQ, 0, bufferId, (uint32_t)in_fifo, t, t); }
-@@ -3669,6 +4247,7 @@
+@@ -3669,6 +4259,7 @@
      s_flip_handler_opd = (u32)(size_t)handler;
      s_flip_handler = handler;
      { u32 c = s_flip_handler_opd ? vm_read32(s_flip_handler_opd) : 0; if (c) s_flip_handler_code = c; }
@@ -2813,7 +2920,7 @@
      gcm_update_handler_mask();
      if (handler) gcm_start_pump_thread();
  }
-@@ -3680,6 +4259,7 @@
+@@ -3680,6 +4271,7 @@
      s_vblank_handler_opd = (u32)(size_t)handler;
      s_vblank_handler = handler;
      { u32 c = s_vblank_handler_opd ? vm_read32(s_vblank_handler_opd) : 0; if (c) s_vblank_handler_code = c; }
@@ -2821,7 +2928,7 @@
      gcm_update_handler_mask();
      if (handler) gcm_start_pump_thread();
  }
-@@ -3808,9 +4388,11 @@
+@@ -3808,9 +4400,11 @@
       * The Orange Box's chooser asks for exactly this, and the page it burned was
       * the one the following cellGcmMapMainMemory would otherwise have taken. */
      if (address < 0x100000u) {
@@ -2836,7 +2943,7 @@
          return CELL_GCM_ERROR_INVALID_VALUE;
      }
  
-@@ -3820,7 +4402,8 @@
+@@ -3820,7 +4414,8 @@
          u32 io      = gcm_io_alloc(0x100000u);
          if (io == 0xFFFFFFFFu) {
              printf("[cellGcmSys] AddressToOffset: no free IO page to auto-map ea 0x%08X\n", address);
@@ -2846,7 +2953,7 @@
              return CELL_GCM_ERROR_FAILURE;
          }
          populate_offset_table(ea_page, io, 0x100000u);
-@@ -4873,5 +5456,6 @@
+@@ -4873,5 +5468,6 @@
      vm_write32(GCM_CONTROL_GUEST_ADDR + 0, put);
      vm_write32(GCM_CONTROL_GUEST_ADDR + 4, get);
      s_fifo_getoff  = get;
@@ -2854,7 +2961,7 @@
 +    s_fifo_calloff = GCM_NO_CALL;
 +    s_last_good_end = 0;
  }
---- a/libs/video/rsx_batch_merge.h
+--- /dev/null
 +++ b/libs/video/rsx_batch_merge.h
 @@ -0,0 +1,83 @@
 +/*
@@ -9528,7 +9635,7 @@
            typedef BOOL (WINAPI *set_ctx_fn)(HANDLE);
            typedef UINT (WINAPI *dpi_sys_fn)(void);
            HMODULE user = GetModuleHandleA("user32.dll");
---- a/libs/video/rsx_run_classify.h
+--- /dev/null
 +++ b/libs/video/rsx_run_classify.h
 @@ -0,0 +1,70 @@
 +/*
@@ -9601,7 +9708,7 @@
 +}
 +
 +#endif /* RSX_RUN_CLASSIFY_H */
---- a/libs/video/rsx_srv_dedupe.h
+--- /dev/null
 +++ b/libs/video/rsx_srv_dedupe.h
 @@ -0,0 +1,91 @@
 +/*
@@ -10479,7 +10586,7 @@
      if (!vk_occ_ready()) return;
      if (m == 0x17CCu) s_occ.enabled = arg != 0;
      else if (m == 0x17C8u) { if (arg == 1u) s_occ.clear = s_occ.next; }
---- a/libs/video/tests/test_batch_merge.c
+--- /dev/null
 +++ b/libs/video/tests/test_batch_merge.c
 @@ -0,0 +1,211 @@
 +/*
@@ -10811,7 +10918,7 @@
      printf("\n===========================================\n");
      printf("Results: %d passed, %d failed\n", g_pass, g_fail);
      return g_fail ? 1 : 0;
---- a/libs/video/tests/test_gcm_run_classify.c
+--- /dev/null
 +++ b/libs/video/tests/test_gcm_run_classify.c
 @@ -0,0 +1,182 @@
 +/* LD_RUN_CLASSIFY in the FIFO walker (cellGcmSys.c, docs/NOTES.md 42, render-work finding 9a).
@@ -10996,7 +11103,7 @@
 +    free(vm_base);
 +    return fails ? 1 : 0;
 +}
---- a/libs/video/tests/test_remap_disjoint.c
+--- /dev/null
 +++ b/libs/video/tests/test_remap_disjoint.c
 @@ -0,0 +1,121 @@
 +/*
@@ -11120,7 +11227,7 @@
 +           (unsigned long long)rejected, fails);
 +    return fails ? 1 : 0;
 +}
---- a/libs/video/tests/test_run_classify.c
+--- /dev/null
 +++ b/libs/video/tests/test_run_classify.c
 @@ -0,0 +1,251 @@
 +/*
@@ -11374,7 +11481,7 @@
 +    printf("[run_classify] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
 +    return fails ? 1 : 0;
 +}
---- a/libs/video/tests/test_srv_dedupe.c
+--- /dev/null
 +++ b/libs/video/tests/test_srv_dedupe.c
 @@ -0,0 +1,343 @@
 +/*
@@ -11720,7 +11827,7 @@
 +    printf("test_srv_dedupe: OK\n");
 +    return 0;
 +}
---- a/libs/video/tests/test_srv_dedupe_sites.c
+--- /dev/null
 +++ b/libs/video/tests/test_srv_dedupe_sites.c
 @@ -0,0 +1,676 @@
 +/*
@@ -12468,7 +12575,7 @@
          printf("FAIL: too few cases exercised a path\n");
          return 1;
      }
---- a/libs/video/tests/test_vertex_fetch_sse2.c
+--- /dev/null
 +++ b/libs/video/tests/test_vertex_fetch_sse2.c
 @@ -0,0 +1,680 @@
 +/*
@@ -13151,7 +13258,7 @@
 +    }
 +    return status;
 +}
---- a/runtime/platform/ps3_getenv.c
+--- /dev/null
 +++ b/runtime/platform/ps3_getenv.c
 @@ -0,0 +1,16 @@
 +/* See include/ps3emu/ps3_getenv.h. */
@@ -14455,9 +14562,14 @@
  int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                                uint32_t job_ea, uint32_t job_desc_size)
  {
-@@ -1542,17 +1609,34 @@
+@@ -1541,18 +1608,39 @@
+     struct timespec t0, t1;
      if (s_prof) timespec_get(&t0, TIME_UTC);
      int rc = spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
++    { static int bi, fi; static uint64_t bns; static unsigned long long bfp;
++      if (ps3_burn_env_ns("PS3_BURN_JOB_NS", 1.0, &bi, &bns)) {
++          if (!fi) { const char* e = getenv("PS3_BURN_JOB_FP"); bfp = e ? strtoull(e, NULL, 16) : 0; fi = 1; }
++          if (!bfp || bfp == (unsigned long long)fp) ps3_burn_ns(bns); } }
      if (s_prof) {
 -        static double acc[64], last; static unsigned cnt[64];
 +        /* Indexed by the full image id (job images run 100..13x, so the old
@@ -14500,7 +14612,7 @@
              }
          }
      }
-@@ -1560,6 +1644,40 @@
+@@ -1560,6 +1648,40 @@
          fprintf(stderr, "[spurs-job] job 0x%08X RETURNED rc=%d\n", job_ea, rc);
          fflush(stderr);
      }
