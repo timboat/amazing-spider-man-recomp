@@ -140,6 +140,10 @@ came from the DS checkout's .venv.
     (GetGameInfo, GetTrophyInfo) plus `PS3_TROPHY_COUNTS=47,1,2,11,33` from TROPHY.TRP (run_proton.sh sets it).
 13. **cellGcmAddressToOffset failure no longer writes 0 to *offset** (libgcm and RPCS3 leave it untouched). The game
     calls it with a literal EA 0 about 156 times per boot (lr 0x0040ADFC). This did not change the picture.
+    Update (2026-12, render plan 0c): page-0 calls now happen every frame, mostly from lr 0x003B4614; logging every
+    one made run_out.txt ~528 MB. The REFUSED line is now rate limited: the first 8 per lr, then one
+    `REFUSED x<count>` line per 65536 calls of that lr, plus an `[a2o-refused]` per-lr summary at exit.
+    `GCM_A2O_LOG=1` prints every call again. Return value and *offset are unchanged either way.
 14. **Where boot is now (2026-11-16 evening):** Main, Legal, Common, Manhattan, Manhattan_Day, BaseSpiderMan,
     BaseEnemies, BaseApartment and BasePettyCrime .pkz all load, and `video/LogosIntros/MarvelIntro.usm` opens. 14 SPURS
     jobs lifted. Frames present at 30 fps, then drop to about 0.2 fps once the movie starts. **Every frame dumped
@@ -782,6 +786,55 @@ came from the DS checkout's .venv.
       * Why the late start breaks the job (the game reusing the parameter record of a job that has not read it
         yet) is inferred from the lifted code (the bad EA comes from word +56 of the job's input record), not
         traced.
+
+53. **Overnight 2026-12-06 (headless, TV off): render thread -17%, the SPU job chain now sets the frame, two
+    stability fixes, freeze tracing.** Measured on tools/gameplay_route.sh with FD_MENUS_ONLY=1 (frame dumps only
+    in the menus), heavy Web Rush / jump rooms (~3000 draws a frame), means over ~9 ten-second windows per run.
+    - **Render-thread round 3** (plan from a multi-agent design pass; each item behind a knob, adversarially reviewed,
+      every check mode run in game with 0 mismatches). tools/run_proton.sh turns them on (SM_RENDER_R3=0 = all off):
+      * LD_LIN_REUSE (linear-path fallbacks reuse their own gathered indices; 5.7k reuses checked/300 frames),
+        LD_GATHER_COMPACT (branch-free restart compaction), batch A (LD_RUN_LEAN, PS3_LOOP_ENV_CACHE; runtime
+        default on), LD_RUN_TABLE + GCM_WALK_HOIST (O(1) next-act, walker switches hoisted; 885M/967M checks),
+        LD_PSO_KEY_MEMO + LD_VTEX_FASTMASK (97M checks), LD_CB_REUSE + LD_PSCB_REUSE (constant blocks reused
+        76-81% vertex / 51-55% pixel, root CBVs skipped; 29M hits checked), LD_IA_FIXED (index/vertex views kept per
+        command list), LD_SURF_FILTER, LD_FETCH_RANGE2, LD_CSV_FASTOUT, LD_HEAP_START_CACHE, LD_PLAIN_RUN (fast lane
+        for plain method headers, 474M headers checked).
+      * Render CPU per frame 28.0 -> 23.3 ms (-17%), render thread 83% -> 68% busy. fps unchanged (~29.6): see below.
+      * Test-only: frame dumps write a row at a time with a kept readback buffer (LD_DUMP_ROWBUF, ~12x faster per
+        dump), LD_FRAME_DUMP_GATE / FD_MENUS_ONLY, the AddressToOffset REFUSED log rate limit (GCM_A2O_LOG=1 = all),
+        counters ([call-stats] under LD_FLUSH_STATS, more [linear-index] detail).
+    - **What sets the frame now** (delay probes, PS3_BURN_*): +2 us per 314DE job (~2 ms a frame of job time)
+      cost +2.5 ms a frame; +3 ms in the drain cost +0.9 ms. The frame (~33.8 ms, smoothly distributed, not
+      vblank-quantised with the flip knobs on) is the latency of the SPU job chains: the drain idles ~8 ms a frame
+      waiting for command buffers, the PPU main thread spends half its time in its usleep(30) wait for the
+      Graphics chain. SPURS_RSX_SHARE=2 (more 314DE jobs at once) does not help (29.2 fps; extra threads compete
+      with the render thread). Job threads (perf): 314DE code ~45%, per-job fingerprint hash of the 30 KB binary
+      5.7%, memcpy 7.7% (spurs_job.c copies the whole binary into LS for every job -- jm2 skips the reload when the
+      same binary is already resident: a candidate, with care for job data that persists between jobs).
+    - **Graphics chain structure** (SPURS_JC_TRACE=all now works -- it parsed "all" as hex 0xA -- plus
+      SPURS_JC_TRACE_FROM=<s>): the RSX chains are SYNC/JOBLIST pairs with some JOBLISTs back to back; the two
+      "Graphics (PPU)" chains append single JOB commands one at a time behind an END marker (~10-35 per lap,
+      SYNC + LWSYNC once per lap). The walker runs single JOBs one after another; on hardware they overlap on the
+      chain's 3 SPUs. SPURS_JOB_BATCH=1 (default 0, chain filter SPURS_JOB_BATCH_CHAINS, reviewed) runs a scanned
+      run of JOBs in parallel, but almost never fires: when the walker arrives only one JOB is written yet. Real
+      overlap needs hardware's model -- the walker hands each JOB to an SPU and goes on, waiting only at
+      SYNC/LWSYNC/GUARD/END (keeping the status JOB before a GUARD in order). Next big lever.
+    - **Stability:**
+      * Share mode keeps the NOTES 52 start order: with SPURS_RSX_SHARE>1 a list thread peeks at the next index,
+        takes the number that job needs, then claims exactly that index (CAS); 0 asserts in 2 share runs (6 before).
+      * FIFO park grace: a frame in the heavy rooms is ~70 ms at worst, and the 50 ms GCM_PARK_GRACE_MS resynced
+        past a command-buffer hole an SPU job had not filled yet (lab2: "FIFO resync (jump-park)", then 314DE polled
+        a label forever = the R1/img=143 stall). run_proton.sh sets GCM_PARK_GRACE_MS=2000: 0 resyncs in the 32
+        runs since (1 in ~12 before).
+      * Parallel JOBLIST fix (NOTES 52): 0 image-155 asserts in ~40 parallel runs with it.
+    - **Wwise ("Ak") freeze reproduced headless** (2 of ~8 long runs reaching the Lab): first a JobGuardNotify on
+      the Ak guard 0x01334280 while it is still open ("pending 1 -> 2" -- the audio PPU got one batch ahead of the
+      walker; the same precursor is in the user's QuarantineRoom crash log), in one run then job EF2189CB5987FF58
+      (image 272) asserting at pc 0x90 on zero inputs, then queue 10 EBUSY forever. Root cause open (what delivers
+      the extra completion event on queue 9). SPURS_AK_TRACE=<guard> keeps a ring of the guard's notifies/consumes,
+      its chain's jobs, queue-9 pushes/receives and SPU halts and prints it at the first stacked notify / halt; on
+      in every run since: not recurred in 8 long traced runs (the stacked notify only in grace4, untraced).
+    - Tools: tools/run_proton.sh SM_EXE=<exe> (run another build), tools/gameplay_route.sh FD_MENUS_ONLY=1.
 
 ## Next steps
 

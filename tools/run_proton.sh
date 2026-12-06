@@ -2,13 +2,13 @@
 # Linux: run port/build/AmazingSpiderManRecomp.exe (the Windows build, tools/build_linux.sh) through
 # Proton via umu-launcher, like demons-souls-recomp's linux/play.sh. Same settings and power guard as
 # tools/run_dev.sh (the Windows dev runner).
-#   tools/run_proton.sh [seconds=0 (0 = until the game exits)] [VAR=value ...]
+#   tools/run_proton.sh [seconds=0 (0 = until the game exits)] [VAR=value ...]   (SM_EXE=<exe> picks another build)
 # Logs: logs/run_out.txt, logs/run_err.txt. Unknown SPU jobs are dumped to port/spu_miss.
 # umu: umu-run on PATH, deps/umu/umu/umu-run, or SM_UMU=/path/to/umu-run. Prefix: wineprefix/.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SECS="${1:-0}"; shift || true
-EXE="$ROOT/port/build/AmazingSpiderManRecomp.exe"
+EXE="${SM_EXE:-$ROOT/port/build/AmazingSpiderManRecomp.exe}"   # SM_EXE=<path>: run another build of the exe
 [ -f "$EXE" ] || { echo "not built: $EXE (tools/build_linux.sh)"; exit 2; }
 UMU=${SM_UMU:-$(command -v umu-run || true)}
 [ -n "$UMU" ] || for c in "$ROOT/deps/umu/umu/umu-run" \
@@ -38,6 +38,16 @@ export PS3_STALL_PEEK="${PS3_STALL_PEEK:-0x01331720:0x130,0x01332550:4,0x012F803
 export GCM_SUBCH1_2D=1   # subchannel 1 = NV0039 buffer copies (texture streaming); nothing 3D goes there
 # PS3_FS_HIDE=name[,name|*.ext] makes those files look missing to the game. Movies play (docs/NOTES.md 28);
 # SM_MOVIES=0 skips them all (~2 minutes of logos + intro before the title screen).
+# Render-thread round 3 (docs/NOTES.md 53): exact items, each checked in game with 0 mismatches; render CPU -17% in
+# the heaviest rooms. SM_RENDER_R3=0 runs without them (each knob can also be set to 0 on its own).
+if [ "${SM_RENDER_R3:-1}" != 0 ]; then
+  for kv in LD_LIN_REUSE=1 LD_GATHER_COMPACT=1 LD_RUN_TABLE=1 GCM_WALK_HOIST=1 LD_PSO_KEY_MEMO=1 LD_VTEX_FASTMASK=1 \
+            LD_CB_REUSE=1 LD_PSCB_REUSE=1 LD_IA_FIXED=1 LD_SURF_FILTER=1 LD_FETCH_RANGE2=1 LD_CSV_FASTOUT=1 \
+            LD_HEAP_START_CACHE=1 LD_PLAIN_RUN=1; do export "$kv"; done
+fi
+# A self-JUMP park in the command stream is an SPU job's command-buffer hole until the job fills it. The 50 ms
+# default grace resynced past holes in the heaviest rooms (~70 ms frames) and the game stalled (docs/NOTES.md 53).
+export GCM_PARK_GRACE_MS=${GCM_PARK_GRACE_MS:-2000}
 for kv in "$@"; do export "$kv"; done
 [ "${SM_MOVIES:-1}" = 0 ] && export PS3_FS_HIDE="${PS3_FS_HIDE:-*.usm}"
 # SM_MOTION_BLUR=<factor> (default 1 = as the game draws it): strength of the camera motion blur, which smears the
