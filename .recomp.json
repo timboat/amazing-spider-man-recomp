@@ -1,0 +1,19 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "The Amazing Spider-Man",
+  "wikidata": "Q2625129",
+  "system": "PS3",
+  "type": "recomp",
+  "status": "in-progress",
+  "targets": ["Windows", "Linux"],
+  "toolchain": "ps3recomp",
+  "approach": "PPU and SPU code statically recompiled to C/C++, run on a PS3 runtime with Direct3D 12 rendering (Linux through Proton); built from the player's own disc image.",
+  "original": {"region": "USA", "serial": "BLUS-30828"},
+  "maintainers": [
+    {"name": "timboat", "link": "https://github.com/timboat"}
+  ],
+  "links": [
+    {"label": "Development log", "url": "https://github.com/timboat/amazing-spider-man-recomp/blob/main/docs/NOTES.md"}
+  ],
+  "notes": "No release yet. Boots through the intro and menus into the Oscorp tower gameplay and has been played to the QuarantineRoom area; stalls and rendering bugs are still being fixed."
+}

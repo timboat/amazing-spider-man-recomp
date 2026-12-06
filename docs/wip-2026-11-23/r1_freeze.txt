@@ -1,0 +1,159 @@
+R1 / start-of-gameplay freeze (user report: after the Oscorp cutscene, pressing R1 to start gameplay, Spider-Man and the
+woman freeze in place; pause menu and background effects keep running). Headless investigation, 2026-11-22.
+
+Repro
+- SM_MOVIES=0 hides every .usm, including video/IntroTower.usm (the movie that plays during the Oscorp sequence). With it
+  hidden the game retries the open ~600 times and takes a different path (loader thread then parks on an event flag:
+  a loading spinner). NOT the user's bug -- test with only the logo movies hidden:
+    PS3_FS_HIDE=ActivisionIntro.usm,BeenoxIntro.usm,ColumbiaIntro.usm,Intro.usm,MarvelIntro.usm
+- With that, 2 of 3 runs reproduce the freeze: after the 01_Tower_040_Lab load every frame is the same hug pose (small
+  camera/arm motion, no HUD), ~29 fps, main thread alive in its vsync pacing loop.
+
+Ruled out
+- Main-thread deadlock: tid 1 keeps cycling its frame loop (vsync wait).
+- Package loaders: Lab / PathSeparation / PodsRooms loader threads finish and exit.
+- SPU jobs: no DROPPED, no chain waits, no halts in the freeze runs.
+- File errors: none after the load.
+- Movie: IntroTower decode (SPURS taskset, 3 event flags ~450 sets / 5 s) stops cleanly just before the Lab load.
+- Audio output: the cellAudio read index (0x58100000) still advances during the freeze. queue 10 (cellAudio ticks ->
+  AK::EventManager, tid 24) overflows 18-23 times around the cutscene, but tid 24 is idle at the freeze.
+- Event flags: sys_event_flag_cancel (132) was unregistered (silent CELL_OK); destroy deleted the lock under waiters
+  and reused the id at once. Fixed (cancel, EBUSY on destroy with waiters, round-robin ids) -- never triggered here,
+  freeze unchanged. Keep the fix; it is real lv2 behaviour.
+
+Also seen
+- image-114 HALT-ASSERT (heqi pc=0xD180) right after the Lab load in 1 of 4 runs WITH the urgent gate on (diag40), and
+  in the gate-off A/B (diag37): the gate made it rarer but it is not gone. That one stalls the whole game (flip waits).
+
+Open
+- Is the hug a scripted wait for input (R1 pressed too early in the pad script) or a stalled script? The late-R1 run
+  (R1 every 15 s, 300-465 s) hit the image-114 stall instead, so still unknown. Next: rerun it with
+  LD_FRAME_DUMP_FROM lowered to ~9000 so the frames cover the R1 presses.
+
+Update (diag41: logo-only hide, R1 tapped every 15 s 300-465 s, frames from 9000)
+- Reached gameplay: Oscorp walk with the woman -> lab -> Spider-Man with the Web Rush tutorial prompt (hold R1). Gameplay ~26 fps.
+- Web Rush stops time while R1 is held: characters freeze, effects keep playing -- what the user described. Either that
+  is the mode working (aim + release R1), or the R1 release is lost and the game stays in it. Testing hold-then-release.
+- The hug-pose freeze of diag38/39 did not happen in diag41 (same build, different R1 timing): still unexplained.
+
+Update (diag42/43): hug freeze again in both (same build + inputs as diag41, which reached gameplay) -> a race.
+- image-114 asserts happen in some runs but diag38 froze with none: not the cause.
+- New debug console command "sync [all]" (boot_main.cpp; lv2_sema_dump in sys_semaphore.c, lv2_evflag_dump in
+  sys_event.c): at the freeze every semaphore/event flag is consistent (no value>0 with a waiter) -> not a lost wake in
+  those. lwcond is poll-style (1 ms) so it cannot lose a wake either.
+- Testing: no Select presses at all (cutscene plays out). If that reaches gameplay the skip is the trigger.
+
+Update (diag44: no Select presses at all, frames from 12000)
+- The whole in-engine cutscene plays (Connors, the lab, the creature attack, the escape) and the game reaches gameplay
+  (Web Rush tutorial prompt) by itself. No hug pose anywhere in it.
+- So the hug freeze is the SKIP path: 4 of 5 runs that pressed Select during the cutscene ended in the hug pose with no
+  HUD; 1 (diag41) skipped into gameplay. Next: find what the skip transition waits on (compare a good skip and a bad
+  one: thread states, SPURS chains, package loads right after the Select press).
+- R1 in gameplay still untested (the cutscene ran until the end of the 640 s run).
+
+KEY CORRECTION (diag47: one Select burst, R1 tapped every 15 s 300-465 s)
+- Frame order: gameplay with the "(Hold) R1 Web Rush mode" prompt FIRST, then the hug pose. The hug is what follows an
+  R1 press in gameplay -- exactly the user's report. The "skip" correlation was timing only: without a skip the
+  cutscene runs past the last R1 tap, so R1 is never pressed in gameplay.
+- Not lost pad input: every pad sweep marks a fresh full report (cellPad.c pad_poll_backend), and diag42 held R1 4 s
+  and released it while frozen -- no change; later taps do nothing either.
+- Picture: characters frozen mid-animation, particles still animating, pause menu works, main loop alive, streaming
+  of the next rooms (PodsRooms) done. Fits Web Rush's slow-time never ramping back (game time scale stuck ~0), e.g. a
+  NaN/denormal in the recompiled time-scale math, or a timer the ramp waits on.
+- Also in this area, separate: image-114 assert (some runs) and a JOBLIST job that never finishes (diag45: 489/490
+  done, helper in "phase 2 job 55"). The stall dump now prints the running job's desc/bin/fingerprint.
+Next: find the game's time-scale value (snapshot guest memory in gameplay vs frozen, look for a float that went to
+0/NaN), then trace the code that writes it.
+
+FOUND (2026-11-25): an unlifted SPURS job dispatched at the R1 / Web Rush moment
+- diag48/49: "[spurs-job] dispatch MISS fp=0xC08013F2D6DEAD1D size=30496" (27-32 times), first at the R1 press, each one
+  DROPPED ("anything waiting on it" hangs). Same failure class as the post-skip black screen (NOTES 45).
+- The stall dump (jl helper desc/bin/fingerprint) also showed the image-114 job (job_3F3879F19B9F5BA9, bin 0x0115E580,
+  atomic add/sub helpers at LS 0xD1B0/0xD268 with alignment asserts at 0xD180/0xD238) as the one that never finishes or
+  asserts -- consistent with it being fed by work the dropped job never produced.
+- Lifted it: port/spu now 47 jobs (job_C08013F2D6DEAD1D); dump copied to port/spu_miss_done. exe diag30/exe/jobs47.exe.
+- Other dumps from diag49 (494FC3CB.., 75A7FB0F.., A7829221.., 60-73% zero bytes, odd sizes) look like garbage
+  descriptors, not lifted.
+- Tools added: console "dump <ea> <len> <file>", scratchpad r1run6.sh (timed console commands), memdiff.py.
+
+Update (diag50/51, jobs47 with C080 lifted): no more dispatch misses, but R1 still stalls the game.
+- diag50: stuck in image 114 (job_3F3879F19B9F5BA9) job 26. diag51: stuck in job_314DE8210599D96E (RSX command-buffer
+  builder, NOTES 24-26) polling GCM labels 0x49/0x4A (EA 0x20000490/0x200004A0) via DMA in spu_func_00006410/6490 until
+  the 256-identical-transfers guard halts it. Same shape as the NOTES 24 freeze: the GPU-side release never happens.
+  diag51 also had "FIFO walker circling ... resync -> put" at fps-lines 42/44 just before (would skip label
+  releases); diag48/50 stalled without it.
+- Stall dump now prints each jl helper's host tid; scratchpad profstuck.sh profiles the stuck helper via the console.
+
+Update (jobs48: also lifted job_49300A6E2F989182, 17280 bytes, dropped 33x at R1): no dispatch misses any more.
+- diag53 still stalls: image 114 asserts first (pc 0xD180, misaligned atomic-counter EA) and is halted, then a FIFO
+  resync, then image 114 polls main memory 0x00780100 (pc 0x2E88, func 0x2FC0) until the DMA repeat guard halts it.
+  Earliest failure = image 114 fed a bad counter pointer; a halted job never finishes its counter updates.
+- Possible second bug: cellGcmSys.c's resync replay writes skipped 0x1D70/0x1D74 releases to the GCM label window
+  regardless of the 0x01A4 semaphore context (0xFEED0001 = main memory by IO offset); rsx_commands.c handles the
+  context correctly. A replayed main-memory release would land in the wrong place.
+- Testing SPURS_JOBLIST_PAR=1 (serial job lists) to see whether parallel list execution feeds image 114 bad input.
+- Many one-off dispatch misses with odd sizes (garbage descriptors / binaries mid-overwrite) -- not lifted.
+- CORRECTION: the resync replay already sends 0x1D70/0x1D74 through rsx_process_method (context honored); only NV406E
+  0x6C goes straight to the label window. The game never changes the 0x01A4 context (only back-end releases at labels
+  0x40/0x4F), so this is not the bug.
+- diag54 (SPURS_JOBLIST_PAR=1, serial lists, ~16 fps): NO image-114 asserts, NO stalls, NO resyncs -- but the hug
+  freeze is still there. So two bugs: (a) a parallel-job-list race feeding image 114 bad input -> assert -> whole-game
+  stall; (b) the hug freeze, independent of (a).
+- diag55 (serial): Cross/Square/Circle/Triangle and more R1 during the hug change nothing -- not a hidden prompt.
+- diag56 (serial, data-segment snapshots 0x011D0000+0x3F7000 at 270/290 s before R1 and 340/380/420 s in the hug):
+  only ~150 words change; frame counters (0x011FA660, 0x012851B4), uptime float (0x0129994C), frame dt (0x01284DD8)
+  and a small step float (0x0130B410, 0.010-0.014) all keep moving after R1 -- nothing in the globals freezes or goes
+  0/NaN. The stuck state lives in heap objects; the next probe needs heap snapshots (much larger) or a human look at
+  what the scene is (audio? prompt?) with the TV on.
+
+Image-114 race, continued (2026-11-25, jobs48c: spu_halt prints every jl helper's job):
+- diag59/diag60: both asserts happened while a SECOND image-114 job (same list/task, chain 0x149FC800, SPUs 2-4 at
+  prio 5) ran on another helper; other helpers ran C080 / 314DE / 71C3. Exclusive SPU numbers are enforced.
+- Not maxContention (Graphics chains: maxCont 5 > 3 eligible SPUs; it is recorded in the attr but never enforced).
+- Not stale local store: SPURS_JOB_LS_ZERO=1 (clear LS per job) still asserts and stalls (diag61/62).
+- diag58: a run with no image-114 assert died instead with AK::EventManager (tid 24, Wwise) calling through a zeroed
+  object (vtbl 0 -> bctr 0x2E0) at the same moment -- likely the same corruption.
+
+The "hug" is not a freeze: with stick input (PAD_STICK) the game is in gameplay ("(X) Jump" prompt, rooms change) and
+the woman's hug pose stays drawn at the same screen spot every frame. The user did not see that one; their "trails"
+are a smeared, multi-copy background while moving (also visible in diag59 frames) -- previous frames blended in.
+
+Render-target capture (diag64: SPURS_JOBLIST_PAR=1, LD_SURF_DUMP gated at 410 s, stick held, 26 surfaces):
+- The stuck woman is real geometry drawn every frame: she is in the normal (G-buffer) and depth targets, not an old
+  image left in a buffer. So that one is game state / skinning (the cutscene actor still drawn, camera-relative).
+- No surface holds a previous frame: no uncleared accumulation target in this capture. The user's "trails" (discrete
+  copies while moving, like a cursor trail; also in diag59, a parallel-mode run) are then most likely the game's
+  motion blur with too-large motion vectors (few-tap blur -> separate copies), or the image-114 corruption feeding
+  the renderer. Needs: a capture DURING a fast turn in parallel mode, or a user photo, to tell which.
+
+Trails (user: only while the camera turns):
+- No unnormalized textures in use ([unnorm] mask=0x0), so not a rect-texture coordinate scale bug.
+- diag65 (serial lists, right stick full turn, frame dump every 20): heavy horizontal camera motion blur on the
+  background with visibly stepped copies (e.g. a railing repeated across the smear); characters stay sharp. ~52-59 fps.
+- diag66: same with LD_SRV_DEDUPE=0 LD_SMALL_OPTS=0 LD_MERGE_PACKETS=0 LD_RUN_CLASSIFY=0 -- blur still there, so the
+  render shortcuts are not the cause.
+- Open: is this the game's own blur at full-speed turns, or too-large motion (stale previous-frame matrix / wrong
+  blur scale)? Next: decompile the blur fragment program (LD_HLSL_DUMP) and log its constants per frame, or compare
+  with real-hardware footage.
+
+Motion-blur shader pinned down (2026-11-26):
+- Fragment programs share upload slots (fp 0x02543800 ran dozens of programs), so LD_HLSL_DUMP's per-offset file and
+  LD_FPCONST_FPOFF are unreliable. New: LD_FPSIG=1 prints an instruction signature per distinct program (16-byte
+  chunks equal to an inline constant are skipped) with its PSO key; LD_FPCONST_SIG=<sig> logs that program's
+  constants on every draw.
+- Camera motion blur = signature e21b573f366cceae (1200 bytes, 12 constants; HLSL in diag69/hlsl_949fe391c66c9215).
+  c0 = packed-depth decode, c1 = (0,0,0,1), c2/c3/c5 = reprojection rows (current pixel -> previous clip), c6 = 0.5,
+  c4/c7 = (1/14, 1/7.9) used as 1/x, c8 = (1/56, 1/31.6), c9.x = 0.1 step per tap, 10 taps weighted by alpha.
+- diag70 (full right-stick turn, ~45 fps): ONE blur draw per frame; the reprojection implies a steady ~8.2 deg turn
+  per frame -- the previous-frame matrix is NOT stale. By the decompiled math the smear should be ~0.25 x the
+  per-frame motion (~35 px here, 3-4 px between taps = smooth), but the frames show a smear several times longer with
+  separate copies. Suspect our decompile of this program (an output-scale modifier / RCP / swizzle in the motion
+  scale chain). Next: hand-decode the 1200-byte ucode against the HLSL, or force constants (LD_FPCONST_FORCE) to see
+  which term sets the spread.
+- diag71: LD_FPCONST_FORCE=e21b573f366cceae:9.x=0 (step 0; FORCE now also matches an LD_FPSIG signature) -> the
+  background stays sharp mid-turn. The smear IS this shader.
+- Hand evaluation of the logged matrix (frame 12387): screen-centre motion ~0.096 UV (~123 px); the shader smears
+  ~0.25 x that (~31 px at centre, ~2x toward the edges). Row autocorrelation of a blurred diag65 frame: smooth decay
+  (0.90 @20 px, 0.74 @40, 0.39 @80), no discrete peaks -> a ~60-80 px smooth smear, consistent with the shader.
+  Conclusion so far: the camera blur behaves as the game wrote it; the user's "cursor trail" look at full-speed
+  turns is likely the game's own effect at our frame rate. Unchecked: the scene alpha the taps are weighted by.

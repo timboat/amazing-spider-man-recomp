@@ -1,0 +1,1145 @@
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2675,27 +2675,29 @@
+  * built from gcm_3d_acts itself) instead of calling it for every data word -- the same split points, so the
+  * same calls in the same order. LD_RUN_CLASSIFY_CHECK=1 also runs the per-word scan for every split and logs
+  * "[run-classify] MISMATCH walker ..." (first 16) where they differ, and "[run-classify] walker checks=N
+- * mismatches=M" every 2^22 splits. File scope so the walker tests can switch it. */
+-static int s_gcm_rc = -1, s_gcm_rc_check;
++ * mismatches=M" every 2^22 splits. File scope so the walker tests can switch it.
++ * LD_RUN_LEAN (docs/NOTES.md 44, rsx_run_classify.h; default 1): gcm_3d_next_act's own frame holds only the set
++ * lookup; the first call (the set build, inlined with the 0x4000-method loop), LD_RUN_CLASSIFY=0's scan and the
++ * check's dual scan are calls (gcm_3d_next_act_v0, gcm_rc_checked). LD_RUN_LEAN=0 (s_gcm_rc 2): every call goes
++ * to gcm_3d_next_act_v0, the function as it was. The walker's own code is unchanged (gcm_3d_next_act stays out of
++ * line, as it was). */
++static int s_gcm_rc = -1, s_gcm_rc_check;   /* s_gcm_rc: -1 not read, 0 scan, 1 set, 2 set with LD_RUN_LEAN=0 */
+ static rsx_act_set s_gcm_rc_set;
+ static unsigned long long s_gcm_rc_checks, s_gcm_rc_bad;
+ static int gcm_3d_acts_fn(u32 m) { return gcm_3d_acts(m); }
+-static void gcm_rc_init(void)
++static RSX_RUN_INLINE void gcm_rc_init_body(void)
+ {
+     const char* e = getenv("LD_RUN_CLASSIFY");
+     const char* c = getenv("LD_RUN_CLASSIFY_CHECK");
+     rsx_act_set_build(&s_gcm_rc_set, gcm_3d_acts_fn);   /* not ok: rsx_act_next scans */
+     s_gcm_rc_check = c && *c && *c != '0';
+-    s_gcm_rc = !(e && *e == '0');
++    s_gcm_rc = rsx_run_mode(e, getenv("LD_RUN_LEAN"));
++    rsx_run_announce("walker", s_gcm_rc, s_gcm_rc_check);
+ }
+-/* The first word j in [i, count) of an incrementing run at <method> with gcm_3d_acts(method + 4j), or count. */
+-static u32 gcm_3d_next_act(u32 method, u32 i, u32 count)
++static RSX_RUN_COLD void gcm_rc_init(void) { gcm_rc_init_body(); }
++/* LD_RUN_CLASSIFY_CHECK's dual scan of one split; set = rsx_act_next's answer. */
++static RSX_RUN_INLINE u32 gcm_rc_checked_body(u32 method, u32 i, u32 count, u32 set)
+ {
+-    if (s_gcm_rc < 0) gcm_rc_init();
+-    if (!s_gcm_rc_check)
+-        return s_gcm_rc ? rsx_act_next(&s_gcm_rc_set, gcm_3d_acts_fn, method, i, count)
+-                        : rsx_act_scan(gcm_3d_acts_fn, method, i, count);
+-    const u32 set = rsx_act_next(&s_gcm_rc_set, gcm_3d_acts_fn, method, i, count);
+     const u32 ref = rsx_act_scan(gcm_3d_acts_fn, method, i, count);
+     s_gcm_rc_checks++;
+     if (set != ref && ++s_gcm_rc_bad <= 16)
+@@ -2705,6 +2707,26 @@
+         fprintf(stderr, "[run-classify] walker checks=%llu mismatches=%llu\n", s_gcm_rc_checks, s_gcm_rc_bad);
+     return s_gcm_rc ? set : ref;
+ }
++static RSX_RUN_COLD u32 gcm_rc_checked(u32 method, u32 i, u32 count, u32 set)
++{
++    return gcm_rc_checked_body(method, i, count, set);
++}
++/* gcm_3d_next_act as it was before LD_RUN_LEAN: the first call, then LD_RUN_CLASSIFY=0 and LD_RUN_LEAN=0. */
++static RSX_RUN_NOINLINE u32 gcm_3d_next_act_v0(u32 method, u32 i, u32 count)
++{
++    if (s_gcm_rc < 0) gcm_rc_init_body();
++    if (!s_gcm_rc_check)
++        return s_gcm_rc ? rsx_act_next(&s_gcm_rc_set, gcm_3d_acts_fn, method, i, count)
++                        : rsx_act_scan(gcm_3d_acts_fn, method, i, count);
++    return gcm_rc_checked_body(method, i, count, rsx_act_next(&s_gcm_rc_set, gcm_3d_acts_fn, method, i, count));
++}
++/* The first word j in [i, count) of an incrementing run at <method> with gcm_3d_acts(method + 4j), or count. */
++static RSX_RUN_NOINLINE u32 gcm_3d_next_act(u32 method, u32 i, u32 count)
++{
++    if (s_gcm_rc != 1) return gcm_3d_next_act_v0(method, i, count);
++    const u32 set = rsx_act_next(&s_gcm_rc_set, gcm_3d_acts_fn, method, i, count);
++    return s_gcm_rc_check ? gcm_rc_checked(method, i, count, set) : set;
++}
+ 
+ /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
+  * plus the methods whose answer the walker writes itself. */
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -46,6 +46,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "ps3emu/log_first.h"
++#include "rsx_run_classify.h"   /* RSX_RUN_* layout attributes, LD_RUN_LEAN (docs/NOTES.md 44) */
+ #if defined(__SSSE3__)
+ #include <tmmintrin.h>   /* LD_RUN_CLASSIFY's window loops: pshufb byte swap (docs/NOTES.md 42) */
+ #endif
+@@ -520,11 +521,18 @@
+  * (dsp_seg_ref) from the same state, and the registers, seen[], constants / program words, load pointer and
+  * generation they leave are compared: "[run-classify] MISMATCH dispatch ..." (first 16) and
+  * "[run-classify] dispatch stretches=N words=W mismatches=M unchecked=U" every 2^20 stretches. The table is
+- * compared with dsp_kind once at start ("[run-classify] MISMATCH dispatch kind table ..."). */
++ * compared with dsp_kind once at start ("[run-classify] MISMATCH dispatch kind table ...").
++ * LD_RUN_LEAN (docs/NOTES.md 44, rsx_run_classify.h; default 1): rsx_dispatch_method_run's own frame holds only
++ * the stretch loop of dsp_run_classified_t, the kind-0 stores and the per-word calls. The first call, the kind
++ * table and its check (dsp_rc_init), RSX_CONST_LOG's parse, LD_RUN_CLASSIFY=0's per-word loop (all in
++ * dsp_method_run_v0), the check's dual run (dsp_seg_checked) and the constant / program stretch loops
++ * (dsp_seg_const, dsp_seg_prog) are calls, so the frame saves no xmm6-xmm15. LD_RUN_LEAN=0: every call goes to
++ * dsp_method_run_v0, the function as it was (init, check and window loops inlined into one frame, dsp_seg_v0). */
+ static u8  s_dsp_kind_tab[0x2000u >> 2];
++/* s_dsp_rc: -1 = not read yet, 0 = LD_RUN_CLASSIFY=0, 1 = the stretch loops, 2 = the same, LD_RUN_LEAN=0. */
+ static int s_dsp_rc = -1, s_dsp_rc_check;
+ static unsigned long long s_dsp_rc_segs, s_dsp_rc_words, s_dsp_rc_bad, s_dsp_rc_unchecked;
+-static void dsp_rc_init(void)
++static RSX_RUN_INLINE void dsp_rc_init_body(void)
+ {
+     for (u32 i = 0; i < (0x2000u >> 2); i++) s_dsp_kind_tab[i] = (u8)dsp_kind(i << 2);
+     const char* e = getenv("LD_RUN_CLASSIFY");
+@@ -537,8 +545,10 @@
+                 fprintf(stderr, "[run-classify] MISMATCH dispatch kind table m=0x%04X tab=%u kind=%u\n", i << 2,
+                         s_dsp_kind_tab[i], dsp_kind(i << 2));
+             }
+-    s_dsp_rc = !(e && *e == '0');
++    s_dsp_rc = rsx_run_mode(e, getenv("LD_RUN_LEAN"));
++    rsx_run_announce("dispatch", s_dsp_rc, s_dsp_rc_check);
+ }
++static RSX_RUN_COLD void dsp_rc_init(void) { dsp_rc_init_body(); }
+ /* What the per-word loop computes: dsp_kind(m) inside the register file, 3 (the logged drop) past it. */
+ static inline u32 dsp_kind_at(u32 m, u32 idx)
+ {
+@@ -566,7 +576,7 @@
+ }
+ #endif
+ /* Kind 0 stretch, words k..e-1: seen[]/regs[] only. */
+-static void dsp_seg_store(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e)
++static RSX_RUN_INLINE void dsp_seg_store(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e)
+ {
+     if (!incr) {   /* one register written e - k times: the count, and the last word's value */
+         const u32 idx = dsp_m(sb, method, 0, 0) >> 2;
+@@ -581,7 +591,8 @@
+     }
+ }
+ /* Kind 1 stretch (constant window, RSX_CONST_LOG off). */
+-static void dsp_seg_const(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e)
++static RSX_RUN_INLINE void dsp_seg_const_body(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k,
++                                              u32 e)
+ {
+     const u32 id = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];   /* outside the window: no word here writes it */
+     for (u32 i = k; i < e; ) {
+@@ -604,7 +615,8 @@
+     }
+ }
+ /* Kind 2 stretch (program window). */
+-static void dsp_seg_prog(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e)
++static RSX_RUN_INLINE void dsp_seg_prog_body(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k,
++                                             u32 e)
+ {
+     u32 load = rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];   /* outside the window: only the lane-3 steps change it */
+     u32 gen = 0;
+@@ -632,14 +644,34 @@
+     rsx->regs[M_VP_UPLOAD_FROM_ID >> 2] = load;
+     rsx_dispatch_vp_generation += gen;
+ }
+-static void dsp_seg(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e, u32 kd)
++/* LD_RUN_LEAN: the window loops in frames of their own (their vec4 constants stay out of the caller's). */
++static RSX_RUN_NOINLINE void dsp_seg_const(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e)
++{
++    dsp_seg_const_body(rsx, sb, method, incr, be, k, e);
++}
++static RSX_RUN_NOINLINE void dsp_seg_prog(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e)
++{
++    dsp_seg_prog_body(rsx, sb, method, incr, be, k, e);
++}
++/* One stretch: the stores inline, the windows called (LD_RUN_LEAN). */
++static RSX_RUN_INLINE void dsp_seg(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e,
++                                   u32 kd)
+ {
+     if (kd == 0) dsp_seg_store(rsx, sb, method, incr, be, k, e);
+     else if (kd == 1) dsp_seg_const(rsx, sb, method, incr, be, k, e);
+     else dsp_seg_prog(rsx, sb, method, incr, be, k, e);
+ }
++/* LD_RUN_LEAN=0: dsp_seg as it was, one out-of-line function with all three loops in it. */
++static RSX_RUN_NOINLINE void dsp_seg_v0(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e,
++                                        u32 kd)
++{
++    if (kd == 0) dsp_seg_store(rsx, sb, method, incr, be, k, e);
++    else if (kd == 1) dsp_seg_const_body(rsx, sb, method, incr, be, k, e);
++    else dsp_seg_prog_body(rsx, sb, method, incr, be, k, e);
++}
+ /* LD_RUN_CLASSIFY_CHECK's reference: the per-word loop's statements for kinds 0, 1 (RSX_CONST_LOG off) and 2. */
+-static void dsp_seg_ref(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e, u32 kd)
++static RSX_RUN_INLINE void dsp_seg_ref(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e,
++                                       u32 kd)
+ {
+     for (u32 i = k; i < e; i++) {
+         const u32 raw = sb | (incr ? method + 4u * i : method);
+@@ -661,7 +693,9 @@
+ }
+ #define DSP_CK_SPAN 4096u
+ typedef char dsp_ck_fits[sizeof(((rsx_dispatch*)0)->constants) <= RSX_DSP_VP_WORDS * 4u ? 1 : -1];
+-static void dsp_seg_checked(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e, u32 kd)
++/* lean = 1: the stretch through dsp_seg (what the lean path runs), 0: through dsp_seg_v0 (LD_RUN_LEAN=0). */
++static RSX_RUN_INLINE void dsp_seg_checked_t(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k,
++                                             u32 e, u32 kd, const int lean)
+ {
+     static u32 regs0[DSP_CK_SPAN], seen0[DSP_CK_SPAN], regs1[DSP_CK_SPAN], seen1[DSP_CK_SPAN];
+     static u32 win0[RSX_DSP_VP_WORDS], win1[RSX_DSP_VP_WORDS];   /* vp[] or constants[] (dsp_ck_fits) */
+@@ -674,7 +708,8 @@
+     s_dsp_rc_segs++; s_dsp_rc_words += e - k;
+     if (hi - lo >= DSP_CK_SPAN) {   /* registers too far apart to keep a copy of: the stretch loop alone */
+         s_dsp_rc_unchecked++;
+-        dsp_seg(rsx, sb, method, incr, be, k, e, kd);
++        if (lean) dsp_seg(rsx, sb, method, incr, be, k, e, kd);
++        else dsp_seg_v0(rsx, sb, method, incr, be, k, e, kd);
+         return;
+     }
+     const u32 n = hi - lo + 1, fid = M_VP_UPLOAD_FROM_ID >> 2;
+@@ -683,7 +718,8 @@
+     const u32 load0 = rsx->regs[fid], gen0 = rsx_dispatch_vp_generation;
+     memcpy(regs0, &rsx->regs[lo], n * 4); memcpy(seen0, &rsx->seen[lo], n * 4);
+     if (kd) memcpy(win0, win, wn);
+-    dsp_seg(rsx, sb, method, incr, be, k, e, kd);   /* the stretch loop */
++    if (lean) dsp_seg(rsx, sb, method, incr, be, k, e, kd);   /* the stretch loop */
++    else dsp_seg_v0(rsx, sb, method, incr, be, k, e, kd);
+     memcpy(regs1, &rsx->regs[lo], n * 4); memcpy(seen1, &rsx->seen[lo], n * 4);
+     if (kd) memcpy(win1, win, wn);
+     const u32 load1 = rsx->regs[fid], gen1 = rsx_dispatch_vp_generation;
+@@ -701,8 +737,15 @@
+         fprintf(stderr, "[run-classify] dispatch stretches=%llu words=%llu mismatches=%llu unchecked=%llu\n",
+                 s_dsp_rc_segs, s_dsp_rc_words, s_dsp_rc_bad, s_dsp_rc_unchecked);
+ }
+-static u32 dsp_run_classified(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 count,
+-                              const volatile int* stop_if_set, const volatile int* stop_if_clear)
++static RSX_RUN_COLD void dsp_seg_checked(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 k, u32 e,
++                                         u32 kd)
++{
++    dsp_seg_checked_t(rsx, sb, method, incr, be, k, e, kd, 1);
++}
++/* lean = 1: rsx_dispatch_method_run's own loop; 0: dsp_method_run_v0's (the old layout). Same statements. */
++static RSX_RUN_INLINE u32 dsp_run_classified_t(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be,
++                                               u32 count, const volatile int* stop_if_set,
++                                               const volatile int* stop_if_clear, const int lean)
+ {
+     for (u32 k = 0; k < count; ) {
+         if ((stop_if_set && *stop_if_set) || (stop_if_clear && !*stop_if_clear)) return k;
+@@ -716,24 +759,32 @@
+             continue;
+         }
+         u32 e = count;   /* !incr: every word is this register */
+-        if (incr)
++        if (incr) {
++            RSX_RUN_NOVEC   /* the stretch end: an early-exit scan, kept scalar (LD_RUN_LEAN) */
+             for (e = k + 1; e < count; e++) {
+                 const u32 me = dsp_m(sb, method, 1, e);
+                 if (dsp_kind_at(me, me >> 2) != kd) break;
+             }
+-        if (s_dsp_rc_check) dsp_seg_checked(rsx, sb, method, incr, be, k, e, kd);
+-        else dsp_seg(rsx, sb, method, incr, be, k, e, kd);
++        }
++        if (s_dsp_rc_check) {
++            if (lean) dsp_seg_checked(rsx, sb, method, incr, be, k, e, kd);
++            else dsp_seg_checked_t(rsx, sb, method, incr, be, k, e, kd, 0);
++        } else if (lean) dsp_seg(rsx, sb, method, incr, be, k, e, kd);
++        else dsp_seg_v0(rsx, sb, method, incr, be, k, e, kd);
+         k = e;
+     }
+     return count;
+ }
+-u32 rsx_dispatch_method_run(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 count,
+-                            const volatile int* stop_if_set, const volatile int* stop_if_clear)
++/* rsx_dispatch_method_run as it was before LD_RUN_LEAN: the first call (RSX_CONST_LOG, the kind table), then every
++ * call with LD_RUN_CLASSIFY=0 (the per-word loop) or LD_RUN_LEAN=0 (the stretch loops in this one frame). */
++static RSX_RUN_NOINLINE u32 dsp_method_run_v0(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be,
++                                              u32 count, const volatile int* stop_if_set,
++                                              const volatile int* stop_if_clear)
+ {
+     if (s_cl_lo == -2) { const char* e = getenv("RSX_CONST_LOG"); s_cl_lo = -1;
+                          if (e) sscanf(e, "%d,%d", &s_cl_lo, &s_cl_hi); }
+-    if (s_dsp_rc < 0) dsp_rc_init();
+-    if (s_dsp_rc) return dsp_run_classified(rsx, sb, method, incr, be, count, stop_if_set, stop_if_clear);
++    if (s_dsp_rc < 0) dsp_rc_init_body();
++    if (s_dsp_rc) return dsp_run_classified_t(rsx, sb, method, incr, be, count, stop_if_set, stop_if_clear, 0);
+     for (u32 k = 0; k < count; k++) {
+         if ((stop_if_set && *stop_if_set) || (stop_if_clear && !*stop_if_clear)) return k;
+         const u32 raw = sb | (incr ? method + 4u * k : method);
+@@ -762,6 +813,13 @@
+     }
+     return count;
+ }
++/* LD_RUN_LEAN: s_dsp_rc == 1 only after dsp_method_run_v0's first call has read RSX_CONST_LOG and built the table. */
++u32 rsx_dispatch_method_run(rsx_dispatch* rsx, u32 sb, u32 method, int incr, const u32* be, u32 count,
++                            const volatile int* stop_if_set, const volatile int* stop_if_clear)
++{
++    if (s_dsp_rc == 1) return dsp_run_classified_t(rsx, sb, method, incr, be, count, stop_if_set, stop_if_clear, 1);
++    return dsp_method_run_v0(rsx, sb, method, incr, be, count, stop_if_set, stop_if_clear);
++}
+ 
+ /* ---- getters ----------------------------------------------------------- */
+ 
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -115,6 +115,7 @@
+ #include "rsx_srv_dedupe.h"   /* LD_SRV_DEDUPE texture-table reuse (docs/NOTES.md 42) */
+ #include "rsx_run_classify.h" /* LD_RUN_CLASSIFY run splits (docs/NOTES.md 42) */
+ #include "rsx_batch_merge.h"  /* LD_MERGE_PACKETS (docs/NOTES.md 42) */
++#include "rsx_loop_env.h"     /* the present's per-frame getenv gates, read once (docs/NOTES.md 44) */
+ #include "rsx_vertex_compact.h"
+ #include "rsx_vp_decompiler.h"
+ 
+@@ -3221,6 +3222,7 @@
+ 
+ /* NV4097 methods the occlusion counter follows (raw method, subchannel bits included). */
+ static void ld_method_run(u32 sb, u32 method, int incr, const u32* be, u32 count);   /* fix 117, below */
++static void ld_method_run_v0(u32 sb, u32 method, int incr, const u32* be, u32 count);   /* LD_RUN_LEAN=0, below */
+ /* fix 117: ld_occ_method's own filter, tested inline so the other ~all method words make no call. */
+ static inline int ld_occ_wants(u32 method)
+ {
+@@ -3232,24 +3234,28 @@
+  * 4j), found from the set of wanted methods (rsx_run_classify.h, built from ld_occ_wants itself, the 0x1FFF
+  * mask included) instead of testing every word -- the same split points. LD_RUN_CLASSIFY_CHECK=1 also runs the
+  * scan for every split: "[run-classify] MISMATCH ld_method_run ..." (first 16), and "[run-classify]
+- * ld_method_run checks=N mismatches=M" every 2^22 splits. Render thread only. */
+-static int g_ld_rc = -1, g_ld_rc_check;
++ * ld_method_run checks=N mismatches=M" every 2^22 splits. Render thread only.
++ * LD_RUN_LEAN (docs/NOTES.md 44, rsx_run_classify.h; default 1): ld_occ_next, inlined into ld_method_run, is
++ * only the set lookup; its first call (the set build over 0x4000 methods), LD_RUN_CLASSIFY=0's scan and the
++ * check's dual scan are calls (ld_occ_next_cold, ld_rc_checked), out of ld_method_run's frame. LD_RUN_LEAN=0:
++ * the walker gets ld_method_run_v0 instead, ld_method_run as it was (ld_occ_next_v0, the old ld_occ_next,
++ * inlined into it); g_ld_rc 2 then, which ld_occ_next_v0 takes as the set, like 1. */
++static int g_ld_rc = -1, g_ld_rc_check;   /* g_ld_rc: -1 not read, 0 scan, 1 set, 2 set with LD_RUN_LEAN=0 */
+ static rsx_act_set g_ld_rc_set;
+ static unsigned long long g_ld_rc_checks, g_ld_rc_bad;
+ static int ld_occ_wants_fn(u32 m) { return ld_occ_wants(m); }
+-static u32 ld_occ_next(u32 method, u32 from, u32 count)
++static RSX_RUN_INLINE void ld_rc_init_body(void)
++{
++    const char* e = getenv("LD_RUN_CLASSIFY");
++    const char* c = getenv("LD_RUN_CLASSIFY_CHECK");
++    rsx_act_set_build(&g_ld_rc_set, ld_occ_wants_fn);   /* not ok: rsx_act_next scans */
++    g_ld_rc_check = c && *c && *c != '0';
++    g_ld_rc = rsx_run_mode(e, getenv("LD_RUN_LEAN"));
++    rsx_run_announce("ld_method_run", g_ld_rc, g_ld_rc_check);
++}
++/* LD_RUN_CLASSIFY_CHECK's dual scan of one split; set = rsx_act_next's answer. */
++static RSX_RUN_INLINE u32 ld_rc_checked_body(u32 method, u32 from, u32 count, u32 set)
+ {
+-    if (g_ld_rc < 0) {
+-        const char* e = getenv("LD_RUN_CLASSIFY");
+-        const char* c = getenv("LD_RUN_CLASSIFY_CHECK");
+-        rsx_act_set_build(&g_ld_rc_set, ld_occ_wants_fn);   /* not ok: rsx_act_next scans */
+-        g_ld_rc_check = c && *c && *c != '0';
+-        g_ld_rc = !(e && *e == '0');
+-    }
+-    if (!g_ld_rc_check)
+-        return g_ld_rc ? rsx_act_next(&g_ld_rc_set, ld_occ_wants_fn, method, from, count)
+-                       : rsx_act_scan(ld_occ_wants_fn, method, from, count);
+-    const u32 set = rsx_act_next(&g_ld_rc_set, ld_occ_wants_fn, method, from, count);
+     const u32 ref = rsx_act_scan(ld_occ_wants_fn, method, from, count);
+     g_ld_rc_checks++;
+     if (set != ref && ++g_ld_rc_bad <= 16)
+@@ -3259,6 +3265,27 @@
+         fprintf(stderr, "[run-classify] ld_method_run checks=%llu mismatches=%llu\n", g_ld_rc_checks, g_ld_rc_bad);
+     return g_ld_rc ? set : ref;
+ }
++static RSX_RUN_COLD u32 ld_rc_checked(u32 method, u32 from, u32 count, u32 set)
++{
++    return ld_rc_checked_body(method, from, count, set);
++}
++/* ld_occ_next as it was before LD_RUN_LEAN (inlined into ld_method_run_v0 as it was into ld_method_run). */
++static RSX_RUN_INLINE u32 ld_occ_next_v0(u32 method, u32 from, u32 count)
++{
++    if (g_ld_rc < 0) ld_rc_init_body();
++    if (!g_ld_rc_check)
++        return g_ld_rc ? rsx_act_next(&g_ld_rc_set, ld_occ_wants_fn, method, from, count)
++                       : rsx_act_scan(ld_occ_wants_fn, method, from, count);
++    return ld_rc_checked_body(method, from, count, rsx_act_next(&g_ld_rc_set, ld_occ_wants_fn, method, from, count));
++}
++/* The lean path's first call and LD_RUN_CLASSIFY=0. */
++static RSX_RUN_COLD u32 ld_occ_next_cold(u32 method, u32 from, u32 count) { return ld_occ_next_v0(method, from, count); }
++static inline u32 ld_occ_next(u32 method, u32 from, u32 count)
++{
++    if (g_ld_rc != 1) return ld_occ_next_cold(method, from, count);
++    const u32 set = rsx_act_next(&g_ld_rc_set, ld_occ_wants_fn, method, from, count);
++    return g_ld_rc_check ? ld_rc_checked(method, from, count, set) : set;
++}
+ static void ld_occ_method(u32 method, u32 arg)
+ {
+     const u32 m = method & 0x1FFFu;
+@@ -16509,7 +16536,8 @@
+ 
+     { extern void (*g_gcm_live_method_run)(u32, u32, int, const u32*, u32);   /* fix 117 */
+       const char* e = getenv("LD_METHOD_RUN");
+-      if (!(e && *e == '0')) g_gcm_live_method_run = ld_method_run; }
++      const char* lean = getenv("LD_RUN_LEAN");   /* docs/NOTES.md 44: 0 = ld_method_run as it was */
++      if (!(e && *e == '0')) g_gcm_live_method_run = (lean && *lean == '0') ? ld_method_run_v0 : ld_method_run; }
+     g.ready = 1;
+     g.enabled = 1;
+     return 0;
+@@ -16626,8 +16654,9 @@
+  * could apply -- the vertex-state trace, the serialised movie-composite / debug-layer path, not ready,
+  * movie mode, an occlusion method -- the word goes through rsx_live_draw_method itself; otherwise it is
+  * rsx_dispatch_method, done by rsx_dispatch_method_run, which re-checks movie mode and readiness before
+- * every word and returns after any word that may have reached a sink. LD_METHOD_RUN=0 = off. */
+-static void ld_method_run(u32 sb, u32 method, int incr, const u32* be, u32 count)
++ * every word and returns after any word that may have reached a sink. LD_METHOD_RUN=0 = off.
++ * lean = 1: ld_method_run (ld_occ_next, LD_RUN_LEAN); 0: ld_method_run_v0, the old layout (ld_occ_next_v0). */
++static RSX_RUN_INLINE void ld_method_run_t(u32 sb, u32 method, int incr, const u32* be, u32 count, const int lean)
+ {
+     if (g_ld_state_trace < 0) g_ld_state_trace = getenv("RSX_VERTEX_STATE_TRACE") ? 1 : 0;
+     for (u32 k = 0; k < count; ) {
+@@ -16640,11 +16669,19 @@
+             continue;
+         }
+         u32 e = k + 1;
+-        if (incr) e = ld_occ_next(method, e, count);   /* LD_RUN_CLASSIFY */
++        if (incr) e = lean ? ld_occ_next(method, e, count) : ld_occ_next_v0(method, e, count);   /* LD_RUN_CLASSIFY */
+         else e = count;
+         k += rsx_dispatch_method_run(&g.rsx, sb, mk, incr, be + k, e - k, &g_ld_movie_mode, (const volatile int*)&g.ready);
+     }
+ }
++static void ld_method_run(u32 sb, u32 method, int incr, const u32* be, u32 count)
++{
++    ld_method_run_t(sb, method, incr, be, count, 1);
++}
++static RSX_RUN_NOINLINE void ld_method_run_v0(u32 sb, u32 method, int incr, const u32* be, u32 count)
++{
++    ld_method_run_t(sb, method, incr, be, count, 0);
++}
+ 
+ void rsx_live_draw_set_movie_mode(int on)
+ {
+@@ -17630,9 +17667,21 @@
+      * pixels stop. ps1_netemu composites PS1 VRAM into a 720x512 surface and
+      * then upscales into the presented 1280x720 one, so the interesting
+      * question is which of those is already empty. */
+-    { static int done = 0; const char* sd = getenv("LD_SURF_DUMP");
+-      u32 at = 1200; { const char* fe = getenv("LD_SURF_DUMP_FRAME");
++    { static int done = 0;
++      /* docs/NOTES.md 44: LD_SURF_DUMP and LD_SURF_DUMP_FRAME read at the first present, not on every one
++       * (rsx_loop_env.h). PS3_LOOP_ENV_CACHE=0 = read on every present (the old code); PS3_LOOP_ENV_CHECK=1 =
++       * the cached values plus a read on every present compared with them, "[loop-env] check present" every
++       * 600 frames. */
++      static int le_mode = -1; static rsx_loop_env le_sd, le_fe; static rsx_loop_env_stats le_st;
++      if (le_mode < 0) {
++          rsx_loop_env_init(&le_sd, "LD_SURF_DUMP"); rsx_loop_env_init(&le_fe, "LD_SURF_DUMP_FRAME");
++          le_mode = rsx_loop_env_mode(getenv("PS3_LOOP_ENV_CACHE"), getenv("PS3_LOOP_ENV_CHECK"));
++          rsx_loop_env_announce(le_mode, "present");
++      }
++      const char* sd = rsx_loop_env_get(&le_sd, le_mode, &le_st, "present");
++      u32 at = 1200; { const char* fe = rsx_loop_env_get(&le_fe, le_mode, &le_st, "present");
+                        if (fe) at = (u32)strtoul(fe, 0, 0); }
++      if (le_mode == RSX_LOOP_ENV_CHECKED && ++le_st.passes % 600u == 0) rsx_loop_env_report("present", &le_st);
+       /* LD_SURF_DUMP_ON_VRAM=1 waits for PS1 VRAM to hold a drawn frame instead
+        * of firing at a frame number. Needs PS1_PC=1, which is what samples it. */
+       int gate;
+--- /dev/null
++++ b/libs/video/rsx_loop_env.h
+@@ -0,0 +1,105 @@
++/*
++ * rsx_loop_env.h -- an environment value read once for a loop that read it on every pass (docs/NOTES.md 44).
++ *
++ * The vblank ticker (runtime/ppu/tests/boot_main.cpp), which is the render thread, asked getenv for
++ * YDKJ_INJECT_Q3 and YDKJ_PACETRACE on every pass of its loop, and the present (rsx_live_draw.c
++ * rsx_live_draw_present) asked for LD_SURF_DUMP and LD_SURF_DUMP_FRAME on every frame. Nothing sets those at
++ * run time, so the value read at the start is what every later read returns. boot_main.cpp is built into the
++ * exe, outside the runtime's force-included getenv cache (ps3_getenv.h), and the exe links the CRT statically,
++ * so its reads were the CRT's getenv: the environment lock and a scan of every variable, which is
++ * common_getenv_nolock in the render thread's drain profile (0.28% of its samples).
++ *
++ * getenv below is the includer's: the runtime's cached ps3_getenv in libs/, the CRT's in boot_main.cpp.
++ * The mode comes from PS3_LOOP_ENV_CACHE / PS3_LOOP_ENV_CHECK, which the caller reads once (rsx_loop_env_mode):
++ *   RSX_LOOP_ENV_LIVE     PS3_LOOP_ENV_CACHE=0: getenv on every pass, as the old code did.
++ *   RSX_LOOP_ENV_CACHED   the default: the value read at the start. It is a private copy, so a later write to the
++ *                         environment (np_psnr.c writes its own variables) cannot free it under the loop.
++ *   RSX_LOOP_ENV_CHECKED  PS3_LOOP_ENV_CHECK=1: the cached value, plus a getenv on every pass compared with it:
++ *                         "[loop-env] MISMATCH" for the first 8, and counts in the caller's periodic
++ *                         "[loop-env] check <where>: ..." line (rsx_loop_env_report). Expected: 0 mismatches.
++ * tests/test_loop_env.c checks it (built as C and as C++: boot_main.cpp includes it too).
++ */
++#ifndef RSX_LOOP_ENV_H
++#define RSX_LOOP_ENV_H
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { RSX_LOOP_ENV_LIVE = 0, RSX_LOOP_ENV_CACHED = 1, RSX_LOOP_ENV_CHECKED = 2 };
++
++typedef struct rsx_loop_env {
++    const char* name;
++    const char* val;   /* a copy of the value read at the start; NULL when the variable was unset */
++} rsx_loop_env;
++
++typedef struct rsx_loop_env_stats {
++    unsigned long long passes;       /* counted by the caller: loop passes, frames */
++    unsigned long long reads;        /* live reads compared (RSX_LOOP_ENV_CHECKED) */
++    unsigned long long mismatches;   /* of those, the ones that differ from the cached value */
++} rsx_loop_env_stats;
++
++/* The two knobs' values (getenv("PS3_LOOP_ENV_CACHE"), getenv("PS3_LOOP_ENV_CHECK")) -> the mode. */
++static inline int rsx_loop_env_mode(const char* cache_knob, const char* check_knob)
++{
++    if (cache_knob && cache_knob[0] == '0') return RSX_LOOP_ENV_LIVE;
++    return (check_knob && check_knob[0] == '1') ? RSX_LOOP_ENV_CHECKED : RSX_LOOP_ENV_CACHED;
++}
++
++/* A copy of an environment value, NULL for NULL. Without memory: the environment's own string, as before. */
++static inline const char* rsx_loop_env_copy(const char* v)
++{
++    if (!v) return NULL;
++    const size_t n = strlen(v) + 1;
++    char* c = (char*)malloc(n);
++    if (!c) return v;
++    memcpy(c, v, n);
++    return c;
++}
++
++static inline void rsx_loop_env_init(rsx_loop_env* e, const char* name)
++{
++    e->name = name;
++    e->val = rsx_loop_env_copy(getenv(name));
++}
++
++/* Two getenv results are the same value: both unset, or both set to the same string. */
++static inline int rsx_loop_env_same(const char* a, const char* b)
++{
++    return a ? (b != NULL && strcmp(a, b) == 0) : b == NULL;
++}
++
++/* The value for this pass: what getenv(e->name) returned before the cache, in every mode. */
++static inline const char* rsx_loop_env_get(const rsx_loop_env* e, int mode, rsx_loop_env_stats* st,
++                                           const char* where)
++{
++    if (mode == RSX_LOOP_ENV_LIVE) return getenv(e->name);
++    if (mode == RSX_LOOP_ENV_CHECKED) {
++        const char* live = getenv(e->name);
++        st->reads++;
++        if (!rsx_loop_env_same(live, e->val) && ++st->mismatches <= 8)
++            fprintf(stderr, "[loop-env] MISMATCH %s %s: cached %s%s%s, live %s%s%s\n", where, e->name,
++                    e->val ? "\"" : "", e->val ? e->val : "(unset)", e->val ? "\"" : "",
++                    live ? "\"" : "", live ? live : "(unset)", live ? "\"" : "");
++    }
++    return e->val;
++}
++
++/* Once at the start: says so when the mode is not the default. */
++static inline void rsx_loop_env_announce(int mode, const char* where)
++{
++    if (mode == RSX_LOOP_ENV_LIVE)
++        fprintf(stderr, "[loop-env] %s: getenv on every pass (PS3_LOOP_ENV_CACHE=0)\n", where);
++    else if (mode == RSX_LOOP_ENV_CHECKED)
++        fprintf(stderr, "[loop-env] %s: cached values checked against getenv on every pass (PS3_LOOP_ENV_CHECK=1)\n",
++                where);
++}
++
++/* The periodic count line of RSX_LOOP_ENV_CHECKED. */
++static inline void rsx_loop_env_report(const char* where, const rsx_loop_env_stats* st)
++{
++    fprintf(stderr, "[loop-env] check %s: %llu passes, %llu live reads, %llu mismatches\n", where,
++            st->passes, st->reads, st->mismatches);
++}
++
++#endif /* RSX_LOOP_ENV_H */
+--- a/libs/video/rsx_run_classify.h
++++ b/libs/video/rsx_run_classify.h
+@@ -17,6 +17,51 @@
+ #define RSX_RUN_CLASSIFY_H
+ 
+ #include <stdint.h>
++#include <stdio.h>
++
++/* LD_RUN_LEAN (docs/NOTES.md 44, render plan step 3; default 1, 0 = the old code layout). The functions every FIFO
++ * header passes through -- rsx_dispatch_method_run (rsx_dispatch.c), gcm_3d_next_act (cellGcmSys.c) and
++ * ld_method_run / ld_occ_next (rsx_live_draw.c) -- had their one-time init, LD_RUN_CLASSIFY_CHECK's dual runs and
++ * (the dispatcher) the constant / program stretch loops inlined, so the frame paid on every header saved what those
++ * needed: rsx_dispatch_method_run pushed 8 registers and saved xmm6-xmm15 (Win64 callee-saved) into a 0x188-byte
++ * frame, for the vectorised kind-table and check-span loops it never runs after the first call. Those parts are now
++ * out of line (RSX_RUN_COLD / RSX_RUN_NOINLINE); the hot path runs the same statements in the same order.
++ * LD_RUN_LEAN=0 routes every call to the old code, kept as it was (each file's *_v0, its helpers inlined as before
++ * through RSX_RUN_INLINE bodies). Check: LD_RUN_CLASSIFY_CHECK=1 (NOTES 42's dual runs, mismatch lines and periodic
++ * count lines, now run from the lean paths) and the .obj's unwind info (no SAVE_XMM128 in the lean functions). */
++#if defined(_MSC_VER) && !defined(__clang__)
++#define RSX_RUN_NOINLINE __declspec(noinline)
++#define RSX_RUN_COLD     __declspec(noinline)
++#define RSX_RUN_INLINE   __forceinline
++#define RSX_RUN_NOVEC    __pragma(loop(no_vector))
++#else
++#define RSX_RUN_NOINLINE __attribute__((noinline))
++#define RSX_RUN_COLD     __attribute__((noinline, cold))
++#define RSX_RUN_INLINE   inline __attribute__((always_inline))
++#if defined(__clang__)
++#define RSX_RUN_NOVEC    _Pragma("clang loop vectorize(disable) interleave(disable)")
++#elif defined(__GNUC__) && __GNUC__ >= 14
++#define RSX_RUN_NOVEC    _Pragma("GCC novector")
++#else
++#define RSX_RUN_NOVEC
++#endif
++#endif
++
++/* LD_RUN_CLASSIFY and LD_RUN_LEAN as one mode: 0 = LD_RUN_CLASSIFY=0 (the per-word scan / loop), 1 = the acting
++ * set or stretch loops in the lean layout, 2 = the same in the old layout (LD_RUN_LEAN=0). */
++static inline int rsx_run_mode(const char* classify, const char* lean)
++{
++    if (classify && *classify == '0') return 0;
++    return (lean && *lean == '0') ? 2 : 1;
++}
++/* One line at init when the layout is not the default or LD_RUN_CLASSIFY_CHECK is on: "[run-lean] <who> ...". */
++static inline void rsx_run_announce(const char* who, int mode, int check)
++{
++    if (mode == 2 || check)
++        fprintf(stderr, "[run-lean] %s %s%s\n", who,
++                mode == 1 ? "lean" : mode == 2 ? "old layout (LD_RUN_LEAN=0)" : "per-word (LD_RUN_CLASSIFY=0)",
++                check ? ", LD_RUN_CLASSIFY_CHECK on" : "");
++}
+ 
+ #define RSX_ACT_DOMAIN 0x4000u   /* methods + 4 * count below this are covered by the set */
+ #define RSX_ACT_MAX    64u
+--- a/libs/video/tests/test_gcm_run_classify.c
++++ b/libs/video/tests/test_gcm_run_classify.c
+@@ -6,7 +6,9 @@
+  * acting set instead of testing every word. Random command streams -- incrementing and non-incrementing
+  * headers over the acting methods (0x50, 0x104, 0x180, 0x1A4, 0x1A8, 0x1800, 0x1D6C/70/74) and plain state --
+  * must reach the renderer and rsx_process_method as the same calls, with the same arguments, in the same
+- * order, with it on and off; LD_RUN_CLASSIFY_CHECK's dual scan must find no mismatch.
++ * order, with it on and off; LD_RUN_CLASSIFY_CHECK's dual scan must find no mismatch. LD_RUN_LEAN (docs/NOTES.md
++ * 44): the same for the lean gcm_3d_next_act (s_gcm_rc 1), the old one (2, gcm_3d_next_act_v0) and a first call
++ * that finds s_gcm_rc unread (-1), each with and without the dual scan; LD_RUN_LEAN=0 parses to 2.
+  *
+  * gcc -std=gnu17 -I include -I libs/video
+  *   libs/video/tests/test_gcm_run_classify.c -ffunction-sections
+@@ -161,9 +163,12 @@
+         const u32 n0 = n_recs;
+         memcpy(ref, recs, (size_t)(n0 < (1u << 20) ? n0 : (1u << 20)) * sizeof(rec_t));
+         for (u32 i = 0; i < n0; i++) { runs_seen += recs[i].kind == 3; words_seen += recs[i].kind != 3; }
+-        for (int mode = 0; mode < 2; mode++) {
+-            s_gcm_rc = 1; s_gcm_rc_check = mode;   /* the acting set; then with the dual scan */
++        for (int mode = 0; mode < 5; mode++) {
++            /* the acting set (lean, then LD_RUN_LEAN=0's old function), each then with the dual scan; last a first
++             * call with the knobs unread (gcm_3d_next_act_v0 reads them: set, no check) */
++            s_gcm_rc = mode == 4 ? -1 : mode < 2 ? 1 : 2; s_gcm_rc_check = mode & 1;
+             walk(ctrl, put);
++            if (mode == 4 && (s_gcm_rc != 1 || s_gcm_rc_check)) { printf("stream %d: first call left s_gcm_rc=%d\n", t, s_gcm_rc); same = 0; }
+             if (n_recs != n0 || memcmp(ref, recs, (size_t)n0 * sizeof(rec_t)) != 0) {
+                 u32 at = 0; while (at < n0 && at < n_recs && !memcmp(&ref[at], &recs[at], sizeof(rec_t))) at++;
+                 printf("stream %d mode %d: differs at call %u of %u/%u\n", t, mode, at, n0, n_recs);
+@@ -176,6 +181,11 @@
+     check(runs_seen > 1000 && words_seen > 100, "the streams exercise both runs and acting words");
+     check(same, "LD_RUN_CLASSIFY=1 hands on the same calls, arguments and order as the per-word scan");
+     check(s_gcm_rc_checks > 0 && s_gcm_rc_bad == 0, "LD_RUN_CLASSIFY_CHECK: no split differs");
++    setenv("LD_RUN_LEAN", "0", 1); gcm_rc_init(); const int lean0 = s_gcm_rc;
++    unsetenv("LD_RUN_LEAN"); gcm_rc_init(); const int lean1 = s_gcm_rc;
++    setenv("LD_RUN_CLASSIFY", "0", 1); setenv("LD_RUN_LEAN", "0", 1); gcm_rc_init(); const int off = s_gcm_rc;
++    unsetenv("LD_RUN_CLASSIFY"); unsetenv("LD_RUN_LEAN");
++    check(lean0 == 2 && lean1 == 1 && off == 0, "LD_RUN_LEAN=0 -> old layout (2), unset -> lean (1), LD_RUN_CLASSIFY=0 -> scan");
+     printf("[gcm_run_classify] %s (%d failed; %llu checked splits)\n", fails ? "FAIL" : "PASS", fails, s_gcm_rc_checks);
+     free(vm_base);
+     return fails ? 1 : 0;
+--- /dev/null
++++ b/libs/video/tests/test_loop_env.c
+@@ -0,0 +1,306 @@
++/*
++ * test_loop_env.c -- rsx_loop_env.h (docs/NOTES.md 44): getenv gates read once for a loop that read them on
++ * every pass (the vblank ticker's YDKJ_INJECT_Q3 / YDKJ_PACETRACE, the present's LD_SURF_DUMP /
++ * LD_SURF_DUMP_FRAME).
++ *
++ * 1. The knobs: PS3_LOOP_ENV_CACHE=0 -> every pass (old code), PS3_LOOP_ENV_CHECK=1 -> checked, else cached.
++ * 2. Models of the two call sites, the old code (getenv on every pass) against the new one in each mode, over
++ *    unset / empty / numeric / odd / long values: the same injections (qid, pass), the same PACETRACE branch
++ *    and the same LD_SURF_DUMP dir / frame on every pass. In the checked mode, 0 mismatches and one live read
++ *    per get; in the cached mode no live read at all.
++ * 3. An environment written under the loop (which nothing in the game does): the old mode follows it, the
++ *    cached modes keep the start value (a private copy, still intact), and the checked mode counts every pass
++ *    that differs, prints the first 8 "[loop-env] MISMATCH" lines and its "[loop-env] check" line.
++ *
++ * Build and run (from deps/ps3recomp), as C and as C++ (boot_main.cpp includes the header):
++ *   cc -std=gnu17 -O2 -Wall -Wextra -I libs/video -o /tmp/test_loop_env libs/video/tests/test_loop_env.c \
++ *     && /tmp/test_loop_env
++ *   c++ -x c++ -std=c++20 -O2 -Wall -Wextra -I libs/video -o /tmp/test_loop_env_cxx \
++ *     libs/video/tests/test_loop_env.c && /tmp/test_loop_env_cxx
++ */
++#include "rsx_loop_env.h"
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++static int fails, checks;
++#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (fails <= 30) { \
++    printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } } while (0)
++
++/* stderr into a temp file while a block runs; returns the captured text (static buffer). */
++static FILE* cap_file; static int cap_saved = -1;
++static void cap_begin(void)
++{
++    fflush(stderr);
++    cap_file = tmpfile();
++    cap_saved = dup(2);
++    dup2(fileno(cap_file), 2);
++}
++static const char* cap_end(void)
++{
++    static char buf[65536];
++    fflush(stderr);
++    dup2(cap_saved, 2); close(cap_saved); cap_saved = -1;
++    rewind(cap_file);
++    const size_t n = fread(buf, 1, sizeof buf - 1, cap_file);
++    buf[n] = 0;
++    fclose(cap_file); cap_file = NULL;
++    return buf;
++}
++static int count_substr(const char* s, const char* sub)
++{
++    int n = 0;
++    for (const char* p = strstr(s, sub); p; p = strstr(p + 1, sub)) n++;
++    return n;
++}
++
++static void set_or_unset(const char* name, const char* v)
++{
++    if (v) setenv(name, v, 1); else unsetenv(name);
++}
++
++/* The sites keep their copies for the life of the process; the models here make many. */
++static void env_free(rsx_loop_env* e)
++{
++    free((void*)(uintptr_t)e->val);
++    e->val = NULL;
++}
++
++/* ---- the vblank ticker's two gates (boot_main.cpp) ------------------------------------------------------ */
++
++#define PASSES 200
++typedef struct { uint32_t inj_qid[PASSES]; int pace[PASSES]; int n_inj; } ticker_log;
++
++/* The old code, verbatim in what it computes: getenv twice a pass for Q3, once for PACETRACE. */
++static void ticker_old(ticker_log* L, int passes, void (*between)(int pass))
++{
++    int s_q3 = 0;
++    memset(L, 0, sizeof *L);
++    for (int p = 0; p < passes; p++) {
++        if (between) between(p);
++        L->inj_qid[p] = 0;
++        if (getenv("YDKJ_INJECT_Q3")) {
++            const char* qe = getenv("YDKJ_INJECT_Q3"); uint32_t qid = (uint32_t)strtoul(qe, 0, 0);
++            if (qid == 0 || qid == 1) qid = 3;
++            if (++s_q3 % 8 == 0) { L->inj_qid[p] = qid; L->n_inj++; }
++        }
++        L->pace[p] = getenv("YDKJ_PACETRACE") ? 1 : 0;
++    }
++}
++
++/* The new code (boot_main.cpp vblank_ticker after docs/NOTES.md 44). */
++static void ticker_new(ticker_log* L, int passes, int mode, rsx_loop_env_stats* st, void (*between)(int pass))
++{
++    rsx_loop_env le_q3, le_pace;
++    rsx_loop_env_init(&le_q3, "YDKJ_INJECT_Q3");
++    rsx_loop_env_init(&le_pace, "YDKJ_PACETRACE");
++    int s_q3 = 0;
++    memset(L, 0, sizeof *L);
++    for (int p = 0; p < passes; p++) {
++        if (between) between(p);
++        L->inj_qid[p] = 0;
++        const char* qe = rsx_loop_env_get(&le_q3, mode, st, "vblank ticker");   /* C: no declaration in the if */
++        if (qe) {
++            uint32_t qid = (uint32_t)strtoul(qe, 0, 0);
++            if (qid == 0 || qid == 1) qid = 3;
++            if (++s_q3 % 8 == 0) { L->inj_qid[p] = qid; L->n_inj++; }
++        }
++        L->pace[p] = rsx_loop_env_get(&le_pace, mode, st, "vblank ticker") ? 1 : 0;
++        if (mode == RSX_LOOP_ENV_CHECKED) st->passes++;
++    }
++    env_free(&le_q3); env_free(&le_pace);
++}
++
++static int ticker_same(const ticker_log* a, const ticker_log* b, int passes)
++{
++    if (a->n_inj != b->n_inj) return 0;
++    for (int p = 0; p < passes; p++)
++        if (a->inj_qid[p] != b->inj_qid[p] || a->pace[p] != b->pace[p]) return 0;
++    return 1;
++}
++
++/* ---- the present's two gates (rsx_live_draw.c rsx_live_draw_present) ------------------------------------ */
++
++typedef struct { char sd[PASSES][320]; int sd_set[PASSES]; uint32_t at[PASSES]; } present_log;
++
++static void present_old(present_log* L, int frames, void (*between)(int pass))
++{
++    for (int f = 0; f < frames; f++) {
++        if (between) between(f);
++        const char* sd = getenv("LD_SURF_DUMP");
++        uint32_t at = 1200; { const char* fe = getenv("LD_SURF_DUMP_FRAME"); if (fe) at = (uint32_t)strtoul(fe, 0, 0); }
++        L->sd_set[f] = sd != NULL; snprintf(L->sd[f], sizeof L->sd[f], "%s", sd ? sd : ""); L->at[f] = at;
++    }
++}
++
++static void present_new(present_log* L, int frames, int mode_knob_cache, int mode_knob_check,
++                        rsx_loop_env_stats* out, int* reports, void (*between)(int pass))
++{
++    /* The site's own statics, fresh for each run. */
++    int le_mode = -1; rsx_loop_env le_sd = {NULL, NULL}, le_fe = {NULL, NULL}; rsx_loop_env_stats le_st = {0, 0, 0};
++    *reports = 0;
++    for (int f = 0; f < frames; f++) {
++        if (between) between(f);
++        if (le_mode < 0) {
++            rsx_loop_env_init(&le_sd, "LD_SURF_DUMP"); rsx_loop_env_init(&le_fe, "LD_SURF_DUMP_FRAME");
++            le_mode = rsx_loop_env_mode(mode_knob_cache ? "0" : NULL, mode_knob_check ? "1" : NULL);
++        }
++        const char* sd = rsx_loop_env_get(&le_sd, le_mode, &le_st, "present");
++        uint32_t at = 1200; { const char* fe = rsx_loop_env_get(&le_fe, le_mode, &le_st, "present");
++                              if (fe) at = (uint32_t)strtoul(fe, 0, 0); }
++        if (le_mode == RSX_LOOP_ENV_CHECKED && ++le_st.passes % 50u == 0) (*reports)++;   /* 600 in the engine */
++        L->sd_set[f] = sd != NULL; snprintf(L->sd[f], sizeof L->sd[f], "%s", sd ? sd : ""); L->at[f] = at;
++    }
++    *out = le_st;
++    env_free(&le_sd); env_free(&le_fe);
++}
++
++static int present_same(const present_log* a, const present_log* b, int frames)
++{
++    for (int f = 0; f < frames; f++)
++        if (a->sd_set[f] != b->sd_set[f] || strcmp(a->sd[f], b->sd[f]) || a->at[f] != b->at[f]) return 0;
++    return 1;
++}
++
++/* ---- environment written under the loop ---------------------------------------------------------------- */
++
++static void q3_changes(int p)
++{
++    if (p == 0) setenv("YDKJ_INJECT_Q3", "5", 1);
++    if (p == 60) setenv("YDKJ_INJECT_Q3", "7", 1);
++    if (p == 120) unsetenv("YDKJ_INJECT_Q3");
++}
++
++int main(void)
++{
++    /* 1. knobs */
++    CHECK(rsx_loop_env_mode(NULL, NULL) == RSX_LOOP_ENV_CACHED, "default");
++    CHECK(rsx_loop_env_mode("1", NULL) == RSX_LOOP_ENV_CACHED, "CACHE=1");
++    CHECK(rsx_loop_env_mode("", NULL) == RSX_LOOP_ENV_CACHED, "CACHE empty");
++    CHECK(rsx_loop_env_mode("0", NULL) == RSX_LOOP_ENV_LIVE, "CACHE=0");
++    CHECK(rsx_loop_env_mode("0", "1") == RSX_LOOP_ENV_LIVE, "CACHE=0 wins over CHECK=1");
++    CHECK(rsx_loop_env_mode(NULL, "1") == RSX_LOOP_ENV_CHECKED, "CHECK=1");
++    CHECK(rsx_loop_env_mode("1", "1") == RSX_LOOP_ENV_CHECKED, "CACHE=1 CHECK=1");
++    CHECK(rsx_loop_env_mode(NULL, "0") == RSX_LOOP_ENV_CACHED, "CHECK=0");
++    CHECK(rsx_loop_env_mode(NULL, "") == RSX_LOOP_ENV_CACHED, "CHECK empty");
++    CHECK(rsx_loop_env_same(NULL, NULL) && rsx_loop_env_same("", "") && rsx_loop_env_same("ab", "ab"), "same");
++    CHECK(!rsx_loop_env_same(NULL, "") && !rsx_loop_env_same("", NULL) && !rsx_loop_env_same("a", "b"), "differ");
++    CHECK(rsx_loop_env_copy(NULL) == NULL, "copy of NULL");
++
++    /* 2. old == new in every mode, for every value, with an environment nobody writes */
++    static char longv[301];
++    memset(longv, '9', 300); longv[300] = 0;
++    const char* vals[] = { NULL, "", "0", "1", "2", "5", "0x10", "abc", "-3", " 7", longv };
++    const int nv = (int)(sizeof vals / sizeof vals[0]);
++    static ticker_log lo, ln;
++    static present_log po, pn;
++    for (int mode = 0; mode <= 2; mode++)
++        for (int a = 0; a < nv; a++)
++            for (int b = 0; b < nv; b += 3) {
++                set_or_unset("YDKJ_INJECT_Q3", vals[a]);
++                set_or_unset("YDKJ_PACETRACE", vals[b]);
++                ticker_old(&lo, PASSES, NULL);
++                rsx_loop_env_stats st = {0, 0, 0};
++                ticker_new(&ln, PASSES, mode, &st, NULL);
++                CHECK(ticker_same(&lo, &ln, PASSES), "ticker mode %d q3=%s pace=%s", mode,
++                      vals[a] ? vals[a] : "(unset)", vals[b] ? vals[b] : "(unset)");
++                CHECK(st.mismatches == 0, "ticker mismatches %llu", st.mismatches);
++                if (mode == RSX_LOOP_ENV_CHECKED)
++                    CHECK(st.reads == 2u * PASSES && st.passes == PASSES, "checked reads %llu passes %llu",
++                          st.reads, st.passes);
++                else
++                    CHECK(st.reads == 0 && st.passes == 0, "mode %d reads %llu", mode, st.reads);
++                CHECK(lo.n_inj == (vals[a] ? PASSES / 8 : 0), "the model injects (%d)", lo.n_inj);
++
++                set_or_unset("LD_SURF_DUMP", vals[a]);
++                set_or_unset("LD_SURF_DUMP_FRAME", vals[b]);
++                present_old(&po, PASSES, NULL);
++                int reports = 0;
++                present_new(&pn, PASSES, mode == RSX_LOOP_ENV_LIVE, mode == RSX_LOOP_ENV_CHECKED, &st, &reports, NULL);
++                CHECK(present_same(&po, &pn, PASSES), "present mode %d sd=%s fe=%s", mode,
++                      vals[a] ? vals[a] : "(unset)", vals[b] ? vals[b] : "(unset)");
++                CHECK(st.mismatches == 0, "present mismatches %llu", st.mismatches);
++                CHECK(reports == (mode == RSX_LOOP_ENV_CHECKED ? PASSES / 50 : 0), "reports %d", reports);
++                if (mode == RSX_LOOP_ENV_CHECKED) CHECK(st.reads == 2u * PASSES, "present reads %llu", st.reads);
++            }
++    unsetenv("YDKJ_INJECT_Q3"); unsetenv("YDKJ_PACETRACE"); unsetenv("LD_SURF_DUMP"); unsetenv("LD_SURF_DUMP_FRAME");
++
++    /* 3. an environment written under the loop */
++    {
++        /* old mode: follows the writes exactly like the old code */
++        unsetenv("YDKJ_INJECT_Q3");
++        ticker_old(&lo, PASSES, q3_changes);
++        rsx_loop_env_stats st = {0, 0, 0};
++        unsetenv("YDKJ_INJECT_Q3");
++        ticker_new(&ln, PASSES, RSX_LOOP_ENV_LIVE, &st, q3_changes);
++        CHECK(ticker_same(&lo, &ln, PASSES), "PS3_LOOP_ENV_CACHE=0 follows the environment");
++        CHECK(lo.inj_qid[55] == 5 && lo.inj_qid[63] == 7 && lo.inj_qid[119] == 7 && lo.inj_qid[127] == 0,
++              "the old code saw the writes (%u %u %u %u)", lo.inj_qid[55], lo.inj_qid[63], lo.inj_qid[119],
++              lo.inj_qid[127]);
++
++        /* cached: the value at the start (set before init here), no live reads */
++        setenv("YDKJ_INJECT_Q3", "5", 1);
++        st.passes = st.reads = st.mismatches = 0;
++        ticker_new(&ln, PASSES, RSX_LOOP_ENV_CACHED, &st, q3_changes);
++        CHECK(ln.n_inj == PASSES / 8, "cached keeps injecting (%d)", ln.n_inj);
++        for (int p = 7; p < PASSES; p += 8) CHECK(ln.inj_qid[p] == 5, "cached qid %u at %d", ln.inj_qid[p], p);
++        CHECK(st.reads == 0 && st.mismatches == 0, "cached: no live reads");
++
++        /* checked: cached value used, every differing pass counted, 8 lines, then the report */
++        setenv("YDKJ_INJECT_Q3", "5", 1);
++        st.passes = st.reads = st.mismatches = 0;
++        cap_begin();
++        ticker_new(&ln, PASSES, RSX_LOOP_ENV_CHECKED, &st, q3_changes);
++        rsx_loop_env_report("vblank ticker", &st);
++        const char* out = cap_end();
++        CHECK(ln.n_inj == PASSES / 8 && ln.inj_qid[71] == 5, "checked uses the cached value");
++        CHECK(st.passes == PASSES && st.reads == 2u * PASSES, "checked counts %llu %llu", st.passes, st.reads);
++        CHECK(st.mismatches == (unsigned long long)(PASSES - 60), "mismatches %llu", st.mismatches);
++        CHECK(count_substr(out, "[loop-env] MISMATCH vblank ticker YDKJ_INJECT_Q3: cached \"5\", live \"7\"") == 8,
++              "8 mismatch lines:\n%s", out);
++        CHECK(count_substr(out, "[loop-env] MISMATCH") == 8, "only 8 lines");
++        char want[160];
++        snprintf(want, sizeof want, "[loop-env] check vblank ticker: %d passes, %d live reads, %d mismatches\n",
++                 PASSES, 2 * PASSES, PASSES - 60);
++        CHECK(strstr(out, want) != NULL, "report line:\n%s", out);
++
++        /* an unset variable that appears: "(unset)" on the cached side */
++        unsetenv("LD_SURF_DUMP");
++        rsx_loop_env e; rsx_loop_env_init(&e, "LD_SURF_DUMP");
++        setenv("LD_SURF_DUMP", "C:\\dump", 1);
++        rsx_loop_env_stats s2 = {0, 0, 0};
++        cap_begin();
++        const char* got = rsx_loop_env_get(&e, RSX_LOOP_ENV_CHECKED, &s2, "present");
++        out = cap_end();
++        CHECK(got == NULL && s2.mismatches == 1, "unset at the start stays unset");
++        CHECK(strstr(out, "[loop-env] MISMATCH present LD_SURF_DUMP: cached (unset), live \"C:\\dump\"") != NULL,
++              "unset line:\n%s", out);
++        CHECK(rsx_loop_env_get(&e, RSX_LOOP_ENV_LIVE, &s2, "present") != NULL, "live sees it");
++        unsetenv("LD_SURF_DUMP");
++        env_free(&e);
++
++        /* the copy is private: rewriting the variable leaves it intact */
++        setenv("YDKJ_PACETRACE", "abc", 1);
++        rsx_loop_env c; rsx_loop_env_init(&c, "YDKJ_PACETRACE");
++        CHECK(c.val && c.val != getenv("YDKJ_PACETRACE") && strcmp(c.val, "abc") == 0, "private copy");
++        setenv("YDKJ_PACETRACE", "xyzxyzxyzxyzxyzxyzxyzxyz", 1);
++        unsetenv("YDKJ_PACETRACE");
++        CHECK(strcmp(c.val, "abc") == 0, "copy intact after the variable changed");
++        env_free(&c);
++
++        /* announce: silent by default */
++        cap_begin();
++        rsx_loop_env_announce(RSX_LOOP_ENV_CACHED, "x");
++        rsx_loop_env_announce(RSX_LOOP_ENV_LIVE, "x");
++        rsx_loop_env_announce(RSX_LOOP_ENV_CHECKED, "x");
++        out = cap_end();
++        CHECK(count_substr(out, "[loop-env] x:") == 2 && strstr(out, "PS3_LOOP_ENV_CACHE=0") &&
++              strstr(out, "PS3_LOOP_ENV_CHECK=1"), "announce:\n%s", out);
++    }
++
++    printf("test_loop_env: %d checks, %d failures\n", checks, fails);
++    return fails ? 1 : 0;
++}
+--- a/libs/video/tests/test_run_classify.c
++++ b/libs/video/tests/test_run_classify.c
+@@ -11,6 +11,11 @@
+  *    for random runs over the program window, the constant window (RSX_CONST_LOG off and on), store-only
+  *    registers, words that end a run (BEGIN_END, batches, CLEAR, immediate data, flips on subchannel 7), other
+  *    subchannels and unusual upload pointers; again with LD_RUN_CLASSIFY_CHECK's dual run on (0 mismatches).
++ * 3. LD_RUN_LEAN (docs/NOTES.md 44): the same for both layouts of the stretch loops -- the lean path
++ *    (s_dsp_rc = 1: dsp_run_classified_t in rsx_dispatch_method_run's frame, the window loops called) and the old
++ *    one (s_dsp_rc = 2: dsp_method_run_v0) -- each with and without the dual run, and for headers whose first
++ *    call finds s_dsp_rc unread (-1: dsp_method_run_v0 builds the table, then the lean path takes over); the
++ *    knobs parse as documented (rsx_run_mode: LD_RUN_CLASSIFY=0 -> 0, LD_RUN_LEAN=0 -> 2, else 1).
+  *
+  * Build and run (from deps/ps3recomp), with and without the SSSE3 vec4 loops:
+  *   cc -std=gnu17 -O2 -Wall -Wextra -I include -I libs/video -o /tmp/test_run_classify \
+@@ -143,8 +148,11 @@
+     r->regs[0x1E9Cu >> 2] = fid;
+ }
+ 
+-/* One FIFO header through both, the way ld_method_run calls it (a new call after every run that stopped). */
+-static int one_header(int check_mode, int const_log)
++/* One FIFO header through both, the way ld_method_run calls it (a new call after every run that stopped).
++ * layout: side A's s_dsp_rc -- 1 the lean path, 2 the old layout (LD_RUN_LEAN=0), -1 not read yet (the first call
++ * goes through dsp_method_run_v0's init; only with check_mode 0, since the init reads LD_RUN_CLASSIFY_CHECK). */
++static unsigned long long s_layout_headers[3];
++static int one_header(int check_mode, int const_log, int layout)
+ {
+     static uint32_t be[2048];
+     const uint32_t sbs[] = { 0, 0, 0, 0, 0x2000u, 0x4000u, 0xE000u, 0x100000u };
+@@ -169,7 +177,7 @@
+     const volatile int* sc = stops == 2 ? &one : NULL;
+     for (int side = 0; side < 2; side++) {
+         rsx_dispatch* r = side ? &B : &A;
+-        s_dsp_rc = side ? 0 : 1;
++        s_dsp_rc = side ? 0 : layout;
+         s_dsp_rc_check = side ? 0 : check_mode;
+         const uint32_t g0 = rsx_dispatch_vp_generation;
+         static uint32_t done[2][2048], calls[2];
+@@ -198,14 +206,35 @@
+     if (memcmp(&A, &B, sizeof A) != 0) {
+         const uint8_t* a = (const uint8_t*)&A; const uint8_t* b = (const uint8_t*)&B;
+         size_t at = 0; while (a[at] == b[at]) at++;
+-        CHECK(0, "state differs at byte %zu: sb=0x%X method=0x%X incr=%d count=%u const_log=%d", at, sb, method, incr,
+-              count, const_log);
++        CHECK(0, "state differs at byte %zu: sb=0x%X method=0x%X incr=%d count=%u const_log=%d layout=%d", at, sb,
++              method, incr, count, const_log, layout);
+         memcpy(&A, &B, sizeof A);
+         return 0;
+     }
++    s_layout_headers[layout < 0 ? 0 : layout]++;
+     return 1;
+ }
+ 
++/* LD_RUN_CLASSIFY / LD_RUN_LEAN as dsp_rc_init and rsx_run_mode read them. */
++static void check_knobs(void)
++{
++    static const struct { const char* c; const char* l; int want; } k[] = {
++        { NULL, NULL, 1 }, { "1", NULL, 1 }, { "", NULL, 1 }, { "0", NULL, 0 }, { NULL, "0", 2 }, { NULL, "1", 1 },
++        { NULL, "", 1 }, { "0", "0", 0 }, { "1", "0", 2 }, { "2", "00", 2 },
++    };
++    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) {
++        CHECK(rsx_run_mode(k[i].c, k[i].l) == k[i].want, "rsx_run_mode(%s, %s) = %d, want %d", k[i].c ? k[i].c : "-",
++              k[i].l ? k[i].l : "-", rsx_run_mode(k[i].c, k[i].l), k[i].want);
++        if (k[i].c) setenv("LD_RUN_CLASSIFY", k[i].c, 1); else unsetenv("LD_RUN_CLASSIFY");
++        if (k[i].l) setenv("LD_RUN_LEAN", k[i].l, 1); else unsetenv("LD_RUN_LEAN");
++        dsp_rc_init();
++        CHECK(s_dsp_rc == k[i].want, "dsp_rc_init: LD_RUN_CLASSIFY=%s LD_RUN_LEAN=%s gave s_dsp_rc=%d, want %d",
++              k[i].c ? k[i].c : "-", k[i].l ? k[i].l : "-", s_dsp_rc, k[i].want);
++    }
++    unsetenv("LD_RUN_CLASSIFY"); unsetenv("LD_RUN_LEAN");
++    printf("[run_classify] knobs parse as documented\n");
++}
++
+ static void check_dispatch(void)
+ {
+     rsx_dispatch_init(&A, NULL);
+@@ -217,14 +246,16 @@
+         if (s_dsp_kind_tab[i] != dsp_kind(i << 2)) { CHECK(0, "kind table m=0x%X", i << 2); break; }
+     seed(&A, 0, 0); seed(&B, 0, 0);
+     unsigned ok = 0, n = 0;
+-    for (int t = 0; t < 300000; t++) {
+-        const int check_mode = t >= 200000;
++    for (int t = 0; t < 600000; t++) {
++        const int check_mode = (t / 100000) & 1;
+         const int const_log = (t % 7) == 3;
++        /* LD_RUN_LEAN: 0..199999 lean, 200000..399999 old layout, then lean again, every 13th unread (-1) */
++        const int layout = (t / 200000) == 1 ? 2 : (!check_mode && t % 13 == 5) ? -1 : 1;
+         if (rnd() % 64u == 0) {   /* some ordinary slots and pointers */
+             const uint32_t c = rnd() % 480u, f = rnd() % 540u;
+             seed(&A, c, f); seed(&B, c, f);
+         }
+-        ok += (unsigned)one_header(check_mode, const_log);
++        ok += (unsigned)one_header(check_mode, const_log, layout);
+         n++;
+         if (fails > 20) break;
+     }
+@@ -232,6 +263,30 @@
+     CHECK(s_dsp_rc_segs > 0, "the check ran no stretches");
+     printf("[run_classify] dispatch: %u/%u headers identical; check stretches=%llu words=%llu unchecked=%llu\n", ok, n,
+            s_dsp_rc_segs, s_dsp_rc_words, s_dsp_rc_unchecked);
++    CHECK(s_layout_headers[0] > 1000 && s_layout_headers[1] > 100000 && s_layout_headers[2] > 100000,
++          "every layout ran: unread %llu, lean %llu, old %llu", s_layout_headers[0], s_layout_headers[1],
++          s_layout_headers[2]);
++    printf("[run_classify] LD_RUN_LEAN layouts: lean %llu, old layout %llu, first call (unread) %llu headers\n",
++           s_layout_headers[1], s_layout_headers[2], s_layout_headers[0]);
++    /* A raised stop flag before the first word: nothing taken, nothing changed, in every mode and layout. */
++    {
++        static rsx_dispatch C;
++        const volatile int one = 1, zero = 0;
++        uint32_t be[64];
++        for (int i = 0; i < 64; i++) be[i] = rnd() | (rnd() << 16);
++        const uint32_t ms[] = { 0x0B80u, 0x1F00u, 0x0100u, 0x1808u };
++        for (int mode = 0; mode <= 2; mode++)
++            for (unsigned i = 0; i < sizeof ms / sizeof ms[0]; i++) {
++                s_dsp_rc = mode; s_dsp_rc_check = 0; s_cl_lo = -1;
++                memcpy(&C, &A, sizeof A);
++                const uint32_t g0 = rsx_dispatch_vp_generation;
++                const uint32_t d1 = rsx_dispatch_method_run(&A, 0, ms[i], 1, be, 64, &one, NULL);
++                const uint32_t d2 = rsx_dispatch_method_run(&A, 0, ms[i], 1, be, 64, NULL, &zero);
++                CHECK(d1 == 0 && d2 == 0 && memcmp(&A, &C, sizeof A) == 0 && g0 == rsx_dispatch_vp_generation,
++                      "stop flag ignored: s_dsp_rc=%d method=0x%X took %u/%u", mode, ms[i], d1, d2);
++            }
++        printf("[run_classify] raised stop flags take no word (per-word, lean, old layout)\n");
++    }
+ #if defined(__SSSE3__)
+     printf("[run_classify] (vec4 loops compiled in)\n");
+ #else
+@@ -246,6 +301,7 @@
+     check_pred("ld_occ_wants", occ_wants);
+     check_random_sets();
+     check_dispatch();
++    check_knobs();
+     printf("[run_classify] %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
+     return fails ? 1 : 0;
+ }
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -47,6 +47,7 @@
+ #include <time.h>       /* clock_gettime: the [hitch] log */
+ #endif
+ #include <math.h>     /* floor / fabs (fix 133 vblank lock); macOS got it through CoreFoundation */
++#include "rsx_loop_env.h"   /* the vblank ticker's per-pass getenv gates, read once (docs/NOTES.md 44) */
+ 
+ extern "C" {
+ uint32_t ppu_load_elf(const char* path);
+@@ -712,6 +713,19 @@
+      * its DONE follows at once. PS3_PRESENT_AFTER_DRAIN=0 = the old order. */
+     static int present_after_drain = -1;
+     if (present_after_drain < 0) { const char* e = getenv("PS3_PRESENT_AFTER_DRAIN"); present_after_drain = !(e && e[0] == '0'); }
++    /* docs/NOTES.md 44: the loop's own getenv gates, YDKJ_INJECT_Q3 and YDKJ_PACETRACE, read once here and not on
++     * every pass. This file is built into the exe, outside the runtime's getenv cache (ps3_getenv.h), so each of
++     * those reads was the CRT's getenv -- the environment lock and a scan of every variable, on this, the render
++     * thread (common_getenv_nolock in its drain profile). rsx_loop_env.h: PS3_LOOP_ENV_CACHE=0 = read on every
++     * pass (the old code); PS3_LOOP_ENV_CHECK=1 = the cached values plus a read on every pass compared with them,
++     * "[loop-env] MISMATCH" lines and a "[loop-env] check vblank ticker" count every 5 s. */
++    const int le_mode = rsx_loop_env_mode(getenv("PS3_LOOP_ENV_CACHE"), getenv("PS3_LOOP_ENV_CHECK"));
++    rsx_loop_env le_q3, le_pace;
++    rsx_loop_env_init(&le_q3, "YDKJ_INJECT_Q3");
++    rsx_loop_env_init(&le_pace, "YDKJ_PACETRACE");
++    rsx_loop_env_stats le_st = {0, 0, 0};
++    double le_report = (double)vb_now_us();
++    rsx_loop_env_announce(le_mode, "vblank ticker");
+     for (;;) {
+         /* Was Sleep(4). The FIFO kick event existed, was signalled on a dry
+          * fence queue, and had no waiter -- so a guest starved for `get` or a
+@@ -792,8 +806,9 @@
+          * it's never posted (producer signals a condvar, never enqueues). Inject a q3
+          * event periodically to test whether delivering the completion advances the
+          * game's state machine to instantiate + display the (force-parsed) menu movie. */
+-        if (getenv("YDKJ_INJECT_Q3")) {
+-            static int s_q3=0; const char* qe=getenv("YDKJ_INJECT_Q3"); uint32_t qid=(uint32_t)strtoul(qe,0,0); if(qid==0||qid==1) qid=3;
++        /* docs/NOTES.md 44: read before the loop (le_q3); was getenv twice a pass. */
++        if (const char* qe = rsx_loop_env_get(&le_q3, le_mode, &le_st, "vblank ticker")) {
++            static int s_q3=0; uint32_t qid=(uint32_t)strtoul(qe,0,0); if(qid==0||qid==1) qid=3;
+             if(++s_q3 % 8 == 0){ int r=sys_event_queue_inject(qid, 0x1234, 0, 0, 0);
+               static int _n=0; if(_n++<12) fprintf(stderr,"[INJQ3] injected q%u event rc=%d\n",qid,r); } }
+         if (rsx_ok) {
+@@ -808,7 +823,7 @@
+ #else
+             if (rsx_pump_messages() != 0) ps3_host_quit("window closed");
+ #endif
+-            if (getenv("YDKJ_PACETRACE")) {
++            if (rsx_loop_env_get(&le_pace, le_mode, &le_st, "vblank ticker")) {   /* docs/NOTES.md 44: le_pace */
+                 static ULONGLONG s_win=0; static int s_pf=0, s_pres=0; static ULONGLONG s_presms=0;
+                 s_pf += fired; s_pres++;
+                 ULONGLONG t0=GetTickCount64(); rsx_present_frame(); ULONGLONG t1=GetTickCount64();
+@@ -836,6 +851,10 @@
+             }
+         }
+         cellGcm_flip_exec_complete();   /* docs/NOTES.md 39: after the count check's present; also without a window */
++        if (le_mode == RSX_LOOP_ENV_CHECKED) {   /* docs/NOTES.md 44: PS3_LOOP_ENV_CHECK's count line */
++            le_st.passes++;
++            if (now - le_report >= 5e6) { rsx_loop_env_report("vblank ticker", &le_st); le_report = now; }
++        }
+     }
+     return 0;
+ }

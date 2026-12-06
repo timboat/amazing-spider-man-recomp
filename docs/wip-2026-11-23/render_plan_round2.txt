@@ -1,0 +1,199 @@
+I checked every proposal's key claims against the code. Nothing was edited, built or run; my only artifact is one local helper script, which re-reads the an4 FIFO walk. Line numbers below refer to deps/ps3recomp/libs/video/rsx_live_draw.c unless another file is named.
+
+**Bottom line.** The ordered list below should take roughly 2.5 to 3.5 ms off the 13.3 ms RSX tail. Frames with 1,100-1,569 draws save about 1.5x more, because most items scale with draws or FIFO headers. The largest unaddressed cost is vertex conversion: rsx_vertex_fetch_tiled, fetch_batches_hoisted, remap_build and the inlined gather together take about 15% of samples, roughly 3 ms/frame.
+
+# 1. What held, what was corrected, what was dropped
+
+**Confirmed in code**
+
+- **Sampler ring.** SMP_RING_TABLES 128 x SMP_TABLE_SIZE 16 = 2048, the D3D12 cap (lines 255-262). sampler_table (2945) only reuses an exact 16-slot match.
+  - The bind loop (14739) fills smp_slots[u] for every enabled unit. Under LD_SMALL_OPTS, g_ld_so_tex_mask holds the enable bits only (9895-9899).
+  - sampler_key (2144) includes min/max LOD and aniso.
+  - The dring flush (15062-15075) is caused by the sampler ring. stats.txt shows dring 81-150 per 150 frames.
+- **What the flush also does** (ld_flush, 3689): it releases retired textures, resets every kick allocator and sets g.upload_used = 0. When the upload arena is full, texture levels are silently dropped (4186/4242/4298). So any change that removes the flush needs an upload guard.
+- **LD_SMP_RECYCLE** exists and is complete (2729, 2971, 7610). It already keeps one kick allocator spare (ld_kick_after_draw) and falls back to the flush when upload use exceeds 32 MB.
+- **Cost of a dring flush.** ld_pipe_wait also adds to g_ldfs_wait (3373). So the dring wait is about 0.61-0.72 ms of fence wait minus 0.233 ms of after-Present wait, i.e. about 0.4-0.5 ms at about one dring per frame. Investigator 1's 0.4-0.55 ms per flush holds.
+- **Vertex cache.**
+  - g_vca_fails is never reset (13872, printed at 14131); the real rate is 1.2-2 fails per frame.
+  - On a fail the code scans all 8192 entries (13872-13876).
+  - Arena blocks are only split, never merged (13860-13868).
+  - An entry that falls back to malloc gets copied into the ring on every later hit.
+  - An insert into the arena binds in place (the miss uploads into the arena instead of the ring), so a miss's extra cost is the key, the source hash and the allocation.
+- **Per-draw submission.** Every draw does an 8,224-byte memcpy plus SetGraphicsRootConstantBufferView(0) (15223-15236), CBV(4), IASetVertexBuffers and IASetIndexBuffer (15329-15395). Topology is always TRIANGLELIST.
+- **FIFO.** In 0x1600-0x187F, rsx_dispatch_method only stores, except 0x1808, 0x1814, 0x1818 and 0x1824 (rsx_dispatch.c 321-470; vtx_const_fold at 282 does nothing in that range, and no immediate-vertex trigger falls there).
+  - rsx_dispatch_method_run's prologue saves xmm6-15 and sets up a 0x188-byte frame (an4/dmr.s).
+  - The call chain per header is: walker, gcm_3d_next_act, then the indirect call to ld_method_run (16630), ld_occ_next, rsx_dispatch_method_run, dsp_run_classified and dsp_seg.
+- **getenv.** YDKJ_INJECT_Q3 and YDKJ_PACETRACE are read on every loop pass (deps/ps3recomp/runtime/ppu/tests/boot_main.cpp 795-796 and 811).
+- **GPU warm work** runs on the same g.queue as the frame (3568-3627) and is gated on g_ld_fence_pub, so frame submits do queue behind a warm chunk.
+- **Texture mask memo.** The fp texture-unit memo hits on 100% of draws ("per-draw 0.0" in stats), so a sampled mask is available on every draw.
+
+**Corrected**
+
+- **"3079 arena fails/frame"** is the total since boot; the real rate is 1.2-2 per frame. "14k hits / 230k misses" are 300-frame totals: 47 hits and 767 misses per frame at 861 draws.
+- **dsp_kind narrowing on its own** is worth about 0.03 ms, as investigator 4 said. I re-walked the diag6 frame: vertex-format and offset words arrive as 1-word headers, so narrowing saves only 814 run re-entries per frame. It is only a prerequisite for the fast path (FIFO step 2).
+- **Investigator 3's ~0.17 ms of fence wait per dring** does not match the flush-stats arithmetic; use about 0.4 ms.
+- **Constant reuse rate.** Using a generation counter alone would catch 55% of draws (no constant write since the previous draw, diag6). Content-equal draws are 77% (captures). So use memcmp as the exact test, with the generation counter as an optional fast path.
+- **B (dispatch prologue).** The xmm6-15 saves are not only from the inlined init. The main path also broadcasts method/sb into xmm6/7 and loads 4 vector constants (dmr.s 0x14e7b68da-6918) for the inlined kind-1/2 vec4 paths and the vectorised stretch scan. Outlining dsp_rc_init alone will not remove them.
+- **Unit canon Step A "stops the sampler ring overflowing"** is unproven. Sampler-key variety from LOD and aniso remains. Measure with count-only mode first.
+
+**Dropped**
+
+- A bigger sampler ring: impossible.
+- An extra per-frame reset: it already happens.
+- A per-frame-in-flight ring: no gain with LD_PIPELINE=1.
+- LD_SMP_PACK: superseded by RECYCLE, or by STATIC if needed.
+- The buddy allocator: superseded by P1+P3.
+- Generation-only constant reuse.
+- SIMD byte-swap, NOP scan, semaphore short-cut and a pipelined decode thread (investigator 4 had already dropped these).
+
+**Correctness item, not performance.** Once 128 distinct sampler states exist since boot, sampler_slot and sampler_slot_tp silently return SMP_DEFAULT (2545, 2562). Nothing counts this; step 7's counter does.
+
+# 2. Ordered implementation list (highest ms/frame per unit of risk first)
+
+1. **A/B LD_SMP_RECYCLE=1 (no code change).**
+   - **Expected:** -0.3 to -0.45 ms; -0.7 to -0.9 ms in the 1.9-dring windows investigator 1 reports from run_err_STATS1.txt (not in stats.txt).
+   - **Exactness:** draw descriptors are identical. The flush schedule changes: ZPASS reports arrive at list completion, and the upload arena is no longer emptied mid-frame.
+   - **Check:** LD_RING_RESET_CHECK=1 LD_FLUSH_STATS=1, 3 route runs against 0. Expect "[ring-reset] check ... 0 mismatches", "upload arena full 0", dring at or near 0, recycle wait under 0.05 ms/frame, and fence wait about 0.25-0.35 ms/frame. Compare report timing with LD_OCC_DBG=1.
+
+2. **Cache two getenv reads in statics** (boot_main.cpp vblank_ticker, 795-796 and 811).
+   - **Expected:** -0.05 ms.
+   - **Exactness:** bit-identical. No risk.
+   - **Check:** common_getenv_nolock drops to 0 in a PS3_SAMPLE_DRAIN profile.
+
+3. **B: keep the dispatcher hot path off xmm6-15** (rsx_dispatch.c rsx_dispatch_method_run 730 and dsp_run_classified 704).
+   - **Change:** make dsp_rc_init, the RSX_CONST_LOG init, dsp_seg_checked and the LD_RUN_CLASSIFY=0 loop noinline/cold. Make dsp_seg_const and dsp_seg_prog noinline. Disable vectorisation of the stretch-end scan (712-723). Do the same for the cold init in gcm_3d_next_act (cellGcmSys.c 2692, gcm_rc_init) and ld_occ_next (3240).
+   - **Expected:** -0.2 to -0.25 ms now; about -0.05 ms once step 8 lands.
+   - **Exactness:** bit-identical (code generation only). Very low risk.
+   - **Check:** objdump shows no movdqa xmm6-15 stores in the prologue. LD_RUN_CLASSIFY_CHECK=1 reports 0 mismatches.
+
+4. **P3: vertex-cache arena failure path** (ld_vca_alloc 13841-13877, ld_vca_reclaim 13830, the insert at 14376-14380, [rstats] 14117-14137).
+   - **Change:**
+     - On a fail, do not insert; no malloc and no extra copy.
+     - Run the old-entry sweep at most once per frame, from the frame-end hook.
+     - Call GetCompletedValue once per frame or every 64 allocations.
+     - Add a generation reset when fails happen in 4 of the last 8 frames.
+     - Reset g_vca_fails each window.
+   - **Knobs:** LD_VCA_FAIL=skip|malloc, LD_VCA_RESET.
+   - **Expected:** -0.1 to -0.25 ms once the arena is exhausted (from about frame 9700 on this route).
+   - **Exactness:** bit-identical. Low risk.
+   - **Check:** LD_RSTATS=1 shows fails per window at 0 and ring copy back to 0.01-0.1 MB/frame. ld_vca_alloc falls below 0.05% in the profile.
+
+5. **Reuse the vertex-constant block** (sink_end_impl 15223-15254).
+   - **Change:** keep a host copy of the last 8,192 B of constants plus xf[8] and its ring offset. If memcmp says equal, and fence_value, gfx_epoch and g_ldrr_epoch are unchanged and the stored offset is below g.cb_used: skip the memcpy and the cb_used advance, and skip CBV(0) when the new g.gs.cbv0 already holds that address.
+   - **Optional later:** a generation counter as a fast path. Its writers are rsx_dispatch.c 262/385/595/602/652/748 and rsx_live_draw.c 14219.
+   - **Knobs:** LD_CB_REUSE, LD_CB_REUSE_CHECK.
+   - **Expected:** -0.15 to -0.3 ms (77% equal content: saves about 5.4 MB/frame of write-combined copies and about 660 calls, minus about 0.1 ms of memcmp).
+   - **Exactness:** bit-identical by construction. Low risk.
+   - **Check:** LD_CB_REUSE_CHECK=1 reports 0 wrong; the LD_CAPTURE_AT PPM dumps match.
+
+6. **FIFO step 1: narrow dsp_kind, then a plain-run fast path in ld_method_run** (rsx_dispatch.c dsp_kind 493, plus rsx_dispatch.h and ld_method_run 16630).
+   - **Change:**
+     - Inside 0x1500-0x19FF, keep kind 3 only for [0x1500,0x1600), [0x1880,0x1A00), 0x1808, 0x1814, 0x1818 and 0x1824.
+     - Export rsx_dispatch_store_only(m) and an inline rsx_dispatch_store_run.
+     - In ld_method_run, build s_ld_plain_run[2][0x800] at init.
+     - When the gate is open and the whole header is plain, do one inline store and return.
+     - The gate must also close for LD_RUN_CLASSIFY=0, LD_RUN_CLASSIFY_CHECK, state trace, movie composite, the debug layer, !g.ready and movie mode.
+   - **Knobs:** LD_PLAIN_RUN (old dsp_kind via LD_DSP_KIND_OLD), LD_PLAIN_RUN_CHECK.
+   - **Expected:** -0.7 to -0.8 ms.
+   - **Exactness:** bit-identical. Low risk.
+   - **Check:**
+     - New test tests/test_rsx_dispatch_store_only.c (memcmp against seen/regs only, in_begin_end 0 and 1, sinks that trap).
+     - LD_PLAIN_RUN_CHECK=1 reports 0 mismatches.
+     - Replay test on the diag6 stream (main_00000000.bin, IO 0x10000 to 0x722F00) matches state hashes at every sink call.
+     - A "[plain-run]" counter on the route confirms the 81% share (it comes from a single Nov 16 frame).
+
+7. **Instrumentation bundle** (zero risk, under 0.02 ms; it decides steps 10, 12 and 15). Put it in before the A/Bs it serves.
+   - Split fence wait by reason plus a 'pipe' bucket in ld_flush and ld_pipe_wait.
+   - [call-stats] per g.list call site.
+   - Count SMP_DEFAULT fallbacks, new sampler tables per frame, and enabled-but-unsampled units per draw.
+   - P0 vertex-cache counters: hits split born-this-frame versus earlier, the share a shadow ghost table would admit, and a 1-in-16 content-recurrence sample.
+   - Optionally, per-module offsets for winevulkan exports in samp_rva_record (ppu_loader.cpp 668).
+
+8. **FIFO step 2: walker fusion** (cellGcmSys.c gcm_word_diag_env 2655, gcm_3d_next_act 2692, walker fast path 3389-3418; rsx_run_classify.h).
+   - **Change:**
+     - C: a bitmap plus u16 next[0x1000] act table (LD_RUN_CLASSIFY=2), also used in ld_occ_next.
+     - A step b: export g_gcm_live_store_run plus a combined table (live plain AND !gcm_3d_acts AND, for subch 0, not 0x64/0x68/0x6C), called once per header before the split loop.
+     - D(1)(2): make gcm_word_diag_env an inline cached read, and reuse ea+4 for dea within the 1 MB page.
+   - **Expected:** a further -0.4 to -0.55 ms.
+   - **Exactness:** bit-identical. Low-medium risk.
+   - **Check:**
+     - tests/test_run_classify.c, exhaustive over both predicates.
+     - test_gcm_run_classify gives the same calls in the same order with LD_PLAIN_RUN 0 and 1.
+     - The diag6 replay test, and the diag34 frame-7650 draws.csv hash diff.
+     - The walker tests (test_gcm_nop_runs, get_on_jump, get_on_release, flip_stream, flip_wrap, park_reuse, resync_labels).
+
+9. **P2 + P6 + P1: vertex-cache admission on second sighting, with a pre-conversion hash and a check mode** (ld_vc_key 13948; the vcache block 14254-14420; fetch_batches_hoisted 11160-11174; fetch_linear_indexed 13517-13537).
+   - **Order:**
+     - First P6 (LD_VC_CHECK=1, which renders fresh data on every hit).
+     - Then P2 (LD_VC_PREHASH: hash the source before conversion, skip the insert when the before and after hashes differ).
+     - Then P1 (LD_VC_ADMIT, LD_VC_ADMIT_WINDOW=8, LD_VC_SITE=1: split into pre-key and finish, a 16K-entry ghost table, a site repeat predictor).
+   - **Expected:** -0.35 to -0.5 ms in the low-hit stretch and -0.3 to -0.45 ms in the ~20% stretch. That is gross; after step 4 the net is about -0.25 to -0.4 ms.
+   - **Exactness:** bit-identical. Moderate risk (hottest per-draw code).
+   - **Check:** LD_VC_CHECK=1 reports 0 mismatches. [vcache] gains a 'torn' field near 0. Vertex-source hash drops from 4.0 to under 0.6 MB/frame, hits per frame are at least today's, vring flushes stay at 0. measure.sh with ADMIT 0 and 1, 3 runs each; the 150-180 s tail must not regress (LD_VCACHE=0 did regress it).
+
+10. **Fixed index and vertex buffer views** (sink_end_impl 15329-15395; ring placement around 14449 and 15503).
+    - **Change:** bind the whole index ring or arena (R32_UINT) once per list and pass StartIndexLocation. Bind the vertex buffer once per (buffer, stride) and pass BaseVertexLocation or StartVertexLocation. Round g.vb_used up to a multiple of the stride.
+    - **Order:** ring first; the arena alignment pad comes after step 9, since both change the same insert block.
+    - **Knobs:** LD_IA_FIXED, LD_IA_FIXED_CHECK (address equality per draw, plus max index < n_verts in a debug variant).
+    - **Expected:** -0.2 to -0.35 ms.
+    - **Exactness:** bit-identical, provided indices stay below n_verts. Out-of-range reads would no longer return 0.
+    - **Risk:** low-medium. The utility passes (6316/6459/6634) must bump gfx_epoch so g.gs is invalidated.
+
+11. **Reuse the pixel-constant block** (ld_upload_pixel_constants 10578 and CBV(4) at 15237).
+    - Same memo scheme as step 5. Also zero only the slots past count.
+    - **Knobs:** LD_PSCB_REUSE, LD_PSCB_REUSE_CHECK.
+    - **Expected:** -0.05 to -0.15 ms, including root-descriptor pushes skipped when both CBVs are unchanged.
+    - **Exactness:** bit-identical. Low risk.
+
+12. **Unit canon Step A** (get_pso 10126 stores sampled_mask; bind loop 14705-15040).
+    - **Change:** for an enabled unit that is not sampled, bind SRV_WHITE (or WHITE_3D) and SMP_DEFAULT, and do not add it to surf_used. Keep zdepth_used and every lookup and side effect.
+    - **Knobs:** LD_UNIT_CANON=3 (count only, run first), then 1; LD_UNIT_CANON_CHECK scans the HLSL for rsx_samp[N] and expects 0 MISMATCH.
+    - **Expected:** -0.05 to -0.15 ms with RECYCLE on (fewer table copies, 20-40 fewer barrier calls); up to -0.3 ms without RECYCLE.
+    - **Exactness:** bit-identical if the mask premise holds (tex_state==1 on 100% of draws today). Low-medium risk.
+
+13. **Small exact items.**
+    - A one-entry memo for ld_hash_structural_render_state (7877, called at 10300; memcmp of seed plus render_state_t, LD_MEMO_CHECK): -0.06 ms.
+    - _mm_prefetch in texture_sample_hash (4537): -0.03 to -0.08 ms.
+
+14. **D(3): burst loop in the walker for consecutive plain headers** (gcm_rsx_process_fifo_unlocked).
+    - **Knobs:** GCM_BURST, GCM_BURST_CHECK.
+    - **Expected:** -0.25 to -0.45 ms on top of step 8.
+    - **Exactness:** bit-identical, but it must replay the loop-top bookkeeping exactly (budget, get publication every 256, trace ring, s_last_ring_off, park_off, s_last_good_end). Medium risk.
+    - **Check:** the walker tests, the diag6 replay test with the same get-publication sequence, and GCM_STREAM_STATS.
+
+15. **GPU warm chunks** (ld_warm_thread 3568-3627). This is a power-safety feature; get your OK first and do not test it on the 4090.
+    - First LD_GPU_WARM_US (chunk about 80 µs; thresholds 120/50 instead of 450/200): -0.07 ms per synchronous wait.
+    - Then optionally LD_GPU_WARM_QUEUE=1 (its own compute queue): about -0.1 ms per wait.
+    - **Exactness:** bit-identical.
+    - **Check:** the plog "gpu" lines keep warm work at 800 ms/s or more, the run_proton power guard passes, and plog column 5 falls from 0.233 to about 0.12 ms.
+
+16. **Free A/Bs** (batch them with any route run):
+    - VKD3D_CONFIG=force_raw_va_cbv: -0.1 to +0.2 ms. Check the PPM compare.
+    - LD_KICK_DRAWS=256: -0.05 to -0.15 ms, but it risks a longer tail; check P p90.
+
+**Conditional or deferred:**
+- **LD_SMP_STATIC (16 one-entry sampler tables):** only if step 1 leaves recycle waits above 0.05 ms/frame or fallback flushes. It changes the root signature and needs the "uarena" flush guard.
+- **LD_PRES_WAIT_DEFER:** medium risk, and it only saves time when the next frame is already queued.
+- **Unit canon Step B:** it changes zdepth snapshot timing.
+- **P5 one-pass pre-key:** -0.05 ms, but it changes key values.
+- **P-alt auto-bypass:** fallback if P1 proves too invasive.
+- **A content-keyed second-level vertex cache:** only if P0's content-recurrence sample is above 30%. It needs P2's pre-conversion hash and could be worth about 1 ms.
+
+**What is exact.** Everything is bit-identical except step 1 (and STATIC/DEFER), which changes ZPASS report timing and stops the mid-frame upload-arena reset.
+
+**Validation protocol.**
+- Baseline runs differ by about ±0.3 ms on the RSX tail (13.33, 13.66 and 13.67 ms across three baseline runs).
+- Items of 0.2 ms or more: 3 route runs each; compare RSX tail mean and p90, the 16-20 ms work bucket (218 of 1,457 frames today) and thr 'rsx render' %.
+- Smaller items: validate by drain-profile sample deltas and the step 7 counters, and land them in batches.
+
+# 3. Parallel lanes (functions touched)
+
+| Lane | Steps | Touches | Order within lane |
+|---|---|---|---|
+| FIFO | 3, 6, 8, 14 | rsx_dispatch.c/.h, rsx_run_classify.h, cellGcmSys.c (walker, gcm_3d_next_act, gcm_word_diag_env), rsx_live_draw.c ld_method_run and ld_occ_next and the init hook | 3 → 6 → 8 → 14. Steps 8 and 14 edit the same walker function. |
+| Vertex cache | 4, 9 (and P0 in step 7) | ld_vca_*, ld_vc_key, ld_vc_stats_frame/ld_rstats_frame, sink_end_impl 14254-14420, fetch_batches_hoisted, fetch_linear_indexed | — |
+| Descriptors | 1 (knob), the sampler counters in step 7, 12 | sampler_table/_needs_flush, ring-reset print, ld_flush stats, get_pso around 10126, bind loop 14705-15075 | — |
+| Per-draw submission | 5, 11, 10 | sink_end_impl 15215-15395, ld_upload_pixel_constants | Keep step 5 memcmp-only so it does not touch rsx_dispatch.c (FIFO lane). Step 10's arena part waits for the vertex-cache lane (same insert block). |
+| Misc | 2, 13, 15 | boot_main.cpp, ld_hash_structural_render_state at the 10300 call in get_pso (same function as the descriptors lane, different lines), texture_sample_hash, ld_warm_thread | — |
+
+The vertex-cache, descriptors and per-draw submission lanes all edit sink_end_impl, but in disjoint blocks. They can be developed in parallel; land them one after another with a rebase. Step 7's fence-wait split and step 1's knob share ld_flush with nothing else in flight.

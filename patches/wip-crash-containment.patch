@@ -1,0 +1,670 @@
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -36,6 +36,7 @@
+ #define PPU_NO_INLINE_LOADS   /* this file defines the out-of-line accessors */
+ #include "ppu_recomp.h"
+ #include "../spu/spu_coh_bitmap.h"   /* spu_coh_line_reserved, for the stores */
++#include "../spu/spu_dma_protect.h"  /* SPU DMA write protection table (docs/NOTES.md 39) */
+ #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE timeline */
+ #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
+ #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
+@@ -3635,6 +3636,10 @@
+ 
+     g_ppu_image_ranges.clear();
+     sys_memory_set_image_query(ppu_image_overlap_end);
++    /* docs/NOTES.md 39: every loaded PT_LOAD with its p_flags, for the SPU DMA
++     * write protection once the loop is done. */
++    struct ppu_seg_perm { uint32_t vaddr; uint64_t memsz; uint32_t p_flags; unsigned idx; };
++    std::vector<ppu_seg_perm> seg_perms;
+     int loaded = 0;
+     for (uint16_t i = 0; i < phnum; i++) {
+         uint64_t ph_off = phoff + (uint64_t)i * phentsize;
+@@ -3677,11 +3682,33 @@
+         if (p_memsz > p_filesz)
+             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
+         g_ppu_image_ranges.push_back({p_vaddr, p_vaddr + (p_memsz > p_filesz ? p_memsz : p_filesz)});
++        seg_perms.push_back({(uint32_t)p_vaddr, p_memsz > p_filesz ? p_memsz : p_filesz,
++                             be32(ph + 4) /* p_flags */, (unsigned)i});
+         loaded++;
+     }
+     free(file);
+     fprintf(stderr, "[ppu] loaded %d PT_LOAD segments, entry OPD 0x%08X\n", loaded, entry);
+ 
++    /* docs/NOTES.md 39: SPU DMA write protection (runtime/spu/spu_dma_protect.h).
++     * A PS3 ELF marks what the SPUs may touch in the high bits of p_flags
++     * (PF_SPU_W = 0x200000), and lv2 maps a segment without it so that an MFC
++     * store faults. Every loaded segment is handed over: those without SPU
++     * write permission (this title's .text, 0x400005) are armed, the SPU-
++     * writable ones (.data/.bss, 0x600006) are not. An ELF none of whose
++     * segments carries a PS3 SPU/RSX bit says nothing about SPU access, and
++     * nothing of it is armed. Knob SPU_DMA_PROTECT (default 1). */
++    {
++        const char* img = strrchr(path, '/');
++        const char* img2 = strrchr(path, '\\');
++        if (img2 && (!img || img2 > img)) img = img2;
++        img = img ? img + 1 : path;
++        int ps3_bits = 0;
++        for (const auto& s : seg_perms) if (s.p_flags & SPU_DMA_PF_PS3_ANY) ps3_bits = 1;
++        spu_dma_protect_reset();
++        for (const auto& s : seg_perms)
++            spu_dma_protect_segment(img, s.idx, s.vaddr, s.memsz, s.p_flags, ps3_bits);
++    }
++
+     /* Arm PPU_GUARD_EA here as well as in lv2_syscall. The syscall path only
+      * runs once the guest CRT is already going, which misses anything the CRT
+      * itself clobbers -- and a .bss-zeroing loop with wrong bounds wipes
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1129,6 +1129,18 @@
+         /* SPURS_RSX_SHARE: a PUTLLC (conditional) ends the shared-line section too (spurs_job.c). */
+         { extern SPURS_SHARE_TLS int g_spurs_job_share; extern void spurs_job_share_release(void);
+           if (__builtin_expect(g_spurs_job_share >= 0, 0)) spurs_job_share_release(); }
++        /* docs/NOTES.md 39: a line in a segment without SPU write permission is
++         * not stored. Reported as a failed PUTLLC (nothing was written) with the
++         * reservation consumed, before any lock: a SPURS job's failure exit
++         * (SPURS_JOB_FAIL_STOP) longjmps out of the refusal. */
++        { const spu_dma_prot_seg* ps = spu_dma_prot_hit(ea, MFC_ATOMIC_LINE);
++          if (__builtin_expect(ps != 0, 0)) {
++              spu_dma_write_refused(ctx, "PUTLLC", cmd, lsa, ea, MFC_ATOMIC_LINE, ps);
++              __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
++              spu_coh_release(ctx);
++              ctx->atomic_stat = 1;
++              return 1;
++          } }
+         /* fix 77: g_spu_putllc_count is no longer bumped here. Its only reader
+          * discards it ((void) in spurs_policy.c), and the increment wrote a
+          * line every SPU thread shares on every PUTLLC. */
+@@ -1215,6 +1227,19 @@
+ 
+     case MFC_PUTLLUC_CMD:
+     case MFC_PUTQLLUC_CMD:
++        /* docs/NOTES.md 39: refused as PUTLLC above; PUTLLUC has no failure
++         * status, so it completes (2) having stored nothing. */
++        { const spu_dma_prot_seg* ps = spu_dma_prot_hit(ea, MFC_ATOMIC_LINE);
++          if (__builtin_expect(ps != 0, 0)) {
++              spu_dma_write_refused(ctx, cmd == MFC_PUTQLLUC_CMD ? "PUTQLLUC" : "PUTLLUC",
++                                    cmd, lsa, ea, MFC_ATOMIC_LINE, ps);
++              __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
++              spu_coh_release(ctx);
++              ctx->atomic_stat = 2;
++              { extern SPURS_SHARE_TLS int g_spurs_job_share; extern void spurs_job_share_release(void);
++                if (__builtin_expect(g_spurs_job_share >= 0, 0)) spurs_job_share_release(); }
++              return 1;
++          } }
+         spu_lockline_lock();
+         { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+           if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
+@@ -3692,6 +3717,24 @@
+      * the job" and reported stop_code 0, which reads as a runaway and sent a long
+      * chase after phantom memory corruption. Decode the target word instead: a
+      * `stop` is opcode 0 in the top 11 bits, so this is unambiguous. */
++    /* docs/NOTES.md 39 (SPURS_JOB_FAIL_STOP): a SPURS job that branches to LS
++     * with no lifted code outside its own binary -- its I/O, stack or scratch,
++     * or the previous job's bytes above them -- or into the unlifted high LS
++     * the guard below catches has gone wild (The Amazing Spider-Man's image 114
++     * on garbage parameters: LS 0x30000, 0x39182, 0x105BC). It ends here, as a
++     * halted SPU: no synthesised stop decoded from stale bytes, no
++     * SPU_INTERP_UNLIFTED / microstep interpretation of them, no drain-resume
++     * into lifted code afterwards. spurs_job.c logs it with the job and
++     * completes it to the chain as a halted job. LS 0 and SPU_JOB_RETURN_LS
++     * (the job's own exits) never reach here. */
++    if (!fn && !ctx->policy_mode) {
++        extern uint32_t spurs_job_bin_end(const spu_context*);
++        extern void spurs_job_fail_stop(spu_context*, const char*, uint32_t);
++        const uint32_t bin_end = spurs_job_bin_end(ctx);   /* 0: not a SPURS job, or the knob is off */
++        const uint32_t p = ctx->pc & SPU_LS_MASK;
++        if (bin_end && p != 0 && (p >= bin_end || p >= SPU_JM2_KERNEL_BASE))
++            spurs_job_fail_stop(ctx, "branch into unlifted LS", p);
++    }
+     if (!fn) {
+         uint32_t p0 = ctx->pc & SPU_LS_MASK;
+         if (p0 + 3 < SPU_LS_SIZE) {
+@@ -4029,8 +4072,21 @@
+      * WWS jobmanager writes a save/restore stub above its static
+      * image and calls it). Interpret the live LS bytes; on success the next
+      * branch re-enters lifted code via the trampoline. */
+-    if (spu_smc_microstep(ctx))
++    if (spu_smc_microstep(ctx)) {
++        /* docs/NOTES.md 39: the interpreter it hands to can HALT; a SPURS job
++         * must then end, not resume its lifted code. */
++        if (ctx->status == SPU_STATUS_STOPPED_BY_HALT && !ctx->policy_mode) {
++            extern void spurs_job_fail_stop(spu_context*, const char*, uint32_t);
++            spurs_job_fail_stop(ctx, "HALT in interpreted code", ctx->pc & SPU_LS_MASK);
++        }
+         return;
++    }
++    /* docs/NOTES.md 39: an unresolved branch ends a SPURS job here (logged with
++     * the job by spurs_job.c); other contexts keep the path below. */
++    if (!ctx->policy_mode) {
++        extern void spurs_job_fail_stop(spu_context*, const char*, uint32_t);
++        spurs_job_fail_stop(ctx, "unresolved branch (BRANCH-TO-0)", ctx->pc & SPU_LS_MASK);
++    }
+     /* Cap the unresolved-branch log PER IMAGE: a global cap let one noisy
+      * image (the FMOD mixer's overlay calls) exhaust it and silently hide
+      * every other image's misses -- LBP's loading jobs skipped their command
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -19,6 +19,7 @@
+ #include "../../include/ps3emu/log_first.h"
+ #include "spu_coherency.h"
+ #include "spu_coh_bitmap.h"   /* g_spu_coh_bits, SPU_COH_SHARED */
++#include "spu_dma_protect.h"  /* the protected-segment table (docs/NOTES.md 39) */
+ #include <stdint.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -100,6 +101,97 @@
+     return 1;
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * SPU DMA write protection (docs/NOTES.md 39)
++ *
++ * An image-114 job of The Amazing Spider-Man, running on garbage parameters,
++ * DMA'd its own local store over the title's .text jump tables (and .data and
++ * the heap); every later PPU failure followed from that. A real MFC faults on
++ * the first PUT into a segment without SPU write permission. The table of such
++ * segments, filled by the ELF loader, is spu_dma_protect.h. Every SPU-
++ * originated write refuses a range that overlaps one: PUT and its variants
++ * (mfc_do_transfer), each PUTL list element (mfc_run_list), SDCRZ, PUTLLC
++ * (exact and light) and PUTLLUC / PUTQLLUC (spu_mfc_atomic_line, spu_channels.c),
++ * and the lean path (mfc_submit_lean hands the transfer to the exact path,
++ * which refuses it). Knob SPU_DMA_PROTECT (default 1). */
++/* Refusals and low-page PUT drops so far, and when each last printed its
++ * periodic count (ms). */
++extern volatile long long g_spu_dma_prot_refused, g_spu_dma_prot_sum_ms;
++extern volatile long long g_spu_dma_lowpage_dropped, g_spu_dma_lowpage_sum_ms;
++SPU_COH_SHARED volatile long long g_spu_dma_prot_refused = 0;
++SPU_COH_SHARED volatile long long g_spu_dma_prot_sum_ms = 0;
++SPU_COH_SHARED volatile long long g_spu_dma_lowpage_dropped = 0;
++SPU_COH_SHARED volatile long long g_spu_dma_lowpage_sum_ms = 0;
++/* Installed by spurs_job.c on its first job (NULL where it is not linked):
++ * the EA of the SPURS job a context runs on this host thread (0 = not a job),
++ * and that job's failure exit -- with SPURS_JOB_FAIL_STOP=1 it ends the job
++ * (spu_halt) and does not return; otherwise it returns. No lock is held at
++ * any call below. */
++typedef uint32_t (*spu_dma_job_ea_fn)(const spu_context*);
++typedef void (*spu_dma_job_fail_fn)(spu_context*, const char* why, uint32_t pc);
++extern spu_dma_job_ea_fn volatile g_spu_dma_job_ea_hook;
++extern spu_dma_job_fail_fn volatile g_spu_dma_job_fail_hook;
++SPU_COH_SHARED spu_dma_job_ea_fn volatile g_spu_dma_job_ea_hook = 0;
++SPU_COH_SHARED spu_dma_job_fail_fn volatile g_spu_dma_job_fail_hook = 0;
++
++/* Past its first 64 lines a log prints one count every 5 s at most. */
++static inline int spu_dma_log_due(volatile long long* last_ms)
++{
++    const long long now = (long long)GetTickCount64();
++    long long last = __atomic_load_n(last_ms, __ATOMIC_RELAXED);
++    if (now - last < 5000) return 0;
++    return __atomic_compare_exchange_n(last_ms, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++}
++
++/* A refused write: count it, log it (every one of the first 64, then the
++ * periodic count), and hand a SPURS job to its failure exit. */
++static SPU_NOINLINE_COLD void spu_dma_write_refused(spu_context* spu, const char* what, uint32_t cmd,
++                                                   uint32_t lsa, uint32_t ea, uint32_t size,
++                                                   const spu_dma_prot_seg* s)
++{
++    const long long n = __atomic_add_fetch(&g_spu_dma_prot_refused, 1, __ATOMIC_RELAXED);
++    const spu_dma_job_ea_fn jf = g_spu_dma_job_ea_hook;
++    const uint32_t job = jf ? jf(spu) : 0;
++    const uint32_t pc = (uint32_t)spu->pc & SPU_LS_MASK;
++    if (n <= 64) {
++        fprintf(stderr, "[spu-dma-protect] REFUSED %s img=%d pc=0x%05X cmd=0x%X lsa=0x%05X ea=0x%08X size=%u"
++                        " job=0x%08X -> seg%u 0x%08X-0x%08X p_flags=0x%X has no SPU write (#%lld)\n",
++                what, spu->image_id, pc, cmd, lsa & SPU_LS_MASK, ea, size, job,
++                s->seg, s->lo, s->hi, s->p_flags, n);
++        fflush(stderr);
++    } else if (spu_dma_log_due(&g_spu_dma_prot_sum_ms)) {
++        fprintf(stderr, "[spu-dma-protect] %lld SPU writes refused so far; latest %s img=%d pc=0x%05X"
++                        " ea=0x%08X size=%u job=0x%08X\n", n, what, spu->image_id, pc, ea, size, job);
++    }
++    const spu_dma_job_fail_fn ff = g_spu_dma_job_fail_hook;
++    if (ff && job) {
++        char why[96];
++        snprintf(why, sizeof why, "refused %s ea=0x%08X size=%u (protected seg%u)", what, ea, size, s->seg);
++        ff(spu, why, pc);   /* SPURS_JOB_FAIL_STOP=1: the job ends here */
++    }
++}
++
++/* A PUT with data to the low 64 KB, dropped (mfc_do_transfer). These had no
++ * log of their own: they shared the malformed-transfer budget of 8 lines,
++ * which the zero-size PUTs every boot issues use up long before gameplay. */
++static SPU_NOINLINE_COLD void spu_dma_lowpage_dropped(spu_context* spu, uint32_t cmd, uint32_t lsa,
++                                                     uint32_t ea, uint32_t size)
++{
++    const long long n = __atomic_add_fetch(&g_spu_dma_lowpage_dropped, 1, __ATOMIC_RELAXED);
++    const spu_dma_job_ea_fn jf = g_spu_dma_job_ea_hook;
++    const uint32_t job = jf ? jf(spu) : 0;
++    const uint32_t pc = (uint32_t)spu->pc & SPU_LS_MASK;
++    if (n <= 64) {
++        fprintf(stderr, "[spu-dma-lowpage] DROPPED PUT img=%d pc=0x%05X cmd=0x%X lsa=0x%05X ea=0x%08X"
++                        " size=%u job=0x%08X (#%lld)\n",
++                spu->image_id, pc, cmd, lsa & SPU_LS_MASK, ea, size, job, n);
++        fflush(stderr);
++    } else if (spu_dma_log_due(&g_spu_dma_lowpage_sum_ms)) {
++        fprintf(stderr, "[spu-dma-lowpage] %lld low-page PUTs dropped so far; latest img=%d pc=0x%05X"
++                        " ea=0x%08X size=%u job=0x%08X\n", n, spu->image_id, pc, ea, size, job);
++    }
++}
++
+ /* MFC queue depth */
+ #define MFC_QUEUE_DEPTH     16
+ 
+@@ -672,6 +764,12 @@
+                     (unsigned long long)ea, size);
+             return -1;
+         }
++        /* docs/NOTES.md 39: zeroing is a write; refused like a PUT. */
++        { const spu_dma_prot_seg* ps = spu_dma_prot_hit((uint32_t)ea, size);
++          if (__builtin_expect(ps != 0, 0)) {
++              spu_dma_write_refused(spu, "SDCRZ", cmd, 0, (uint32_t)ea, size, ps);
++              return -1;
++          } }
+         /* Storage controls impose a barrier in their tag group. Ordinary
+          * transfers finish synchronously, but a stalled list does not. This
+          * engine cannot execute SDCRZ ahead of that still-pending transfer. */
+@@ -716,11 +814,19 @@
+            * nothing useful and buries the real destinations in the histogram.
+            * GETs from low EAs stay allowed: they only read garbage, and
+            * LBP_SKIP_NULL_DMA already exists to test zeroing them instead. */
++          const int lowpage = mfc_is_put(cmd) && (uint32_t)ea < 0x10000u;
+           int malformed = (size == 0) || (size > 0x4000)
+                        || (size >= 16 && (size & 15))
+                        || (((lsa ^ (uint32_t)ea) & 15) != 0)
+-                       || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u);
++                       || lowpage;
+           if (malformed) {
++              /* docs/NOTES.md 39: a low-page PUT that carries data logs on its
++               * own budget (spu_dma_lowpage_dropped); the 8 lines below are
++               * spent on the zero-size PUTs of every boot. */
++              if (lowpage && size) {
++                  spu_dma_lowpage_dropped(spu, cmd, lsa, (uint32_t)ea, size);
++                  return 0;
++              }
+               static int _n = 0;
+               if (PS3_LOG_FIRST(_n, 8))
+                   fprintf(stderr, "[mfc] REJECTED malformed transfer: img=%d pc=0x%05X"
+@@ -729,6 +835,16 @@
+                           lsa, (uint32_t)ea, size);
+               return 0;
+           } } }
++    /* docs/NOTES.md 39: a PUT into a segment without SPU write permission is
++     * refused (a real MFC faults on it). -1 as for an uncommitted EA: the tag
++     * still completes, and a list stops at the element. */
++    if (mfc_is_put(cmd)) {
++        const spu_dma_prot_seg* ps = spu_dma_prot_hit((uint32_t)ea, size);
++        if (__builtin_expect(ps != 0, 0)) {
++            spu_dma_write_refused(spu, "PUT", cmd, lsa, (uint32_t)ea, size, ps);
++            return -1;
++        }
++    }
+     /* fix 77: SPU_DMACHK / SPU_GETHIST / SPU_PUTHIST / SPU_MFC_TRACE (mfc_xfer_diag_hist). */
+     if (mfc_diag_on()) mfc_xfer_diag_hist(spu, lsa, ea, size, cmd);
+     /* Validate size */
+@@ -971,6 +1087,17 @@
+              * 1/2/4/8-byte transfers. The EA supplies its byte offset within
+              * the first quadword. Keep the rounded cursor for stall/resume. */
+             uint32_t transfer_lsa = (dest_lsa & ~15u) | (eal & 15u);
++            /* docs/NOTES.md 39: a PUTL element into a protected segment is
++             * refused here, so the log names the list; the list stops at it
++             * (rc -1, as for any failed element). */
++            if (mfc_is_put(base_cmd)) {
++                const spu_dma_prot_seg* ps = spu_dma_prot_hit((uint32_t)ea, xfer_size);
++                if (__builtin_expect(ps != 0, 0)) {
++                    spu_dma_write_refused(spu, "PUTL-element", base_cmd | 0x04u, transfer_lsa,
++                                          (uint32_t)ea, xfer_size, ps);
++                    return -1;
++                }
++            }
+             int rc = mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
+             if (rc != 0) return rc;
+             dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
+@@ -1903,7 +2030,8 @@
+  * mfc_do_transfer's special cases can touch: the DMA diagnostics off (this TU's mfc_diag_on), no policy-module
+  * trace, not the YDKJ cri-chain probe pair, not malformed, EA >= 0x10000 (no LBP / DSP-image low-EA GETs), inside
+  * local store, not a 368-byte GET (its EA feeds the DSP-image log), not the wws-batch probe, not a PUT into the
+- * POISON region, both EA pages already marked committed (mfc_ea_range_committed then has nothing to do). Then it
++ * POISON region or a protected segment (docs/NOTES.md 39), both EA pages already marked committed
++ * (mfc_ea_range_committed then has nothing to do). Then it
+  * runs exactly mfc_submit's and mfc_do_transfer's remaining statements, in order, through the same helpers
+  * (mfc_repeat_watch, mfc_get_ls_watch, mfc_put_coherent, mfc_put_sync_watch). Returns 0, having done nothing, when
+  * the transfer is not covered. The caller (spu_wrch_mfc_dma) also takes the exact path whenever any env switch
+@@ -1923,6 +2051,8 @@
+     if ((uint64_t)(lsa & SPU_LS_MASK) + (uint64_t)size > (uint64_t)SPU_LS_SIZE) return 0;
+     if (cmd == MFC_GET_CMD && (size == 368 || (spu->image_id == 2 && lsa == 0xC00u))) return 0;
+     if (cmd == MFC_PUT_CMD && ea32 < 0x40005000u && ea32 + size > 0x40003000u) return 0;
++    /* docs/NOTES.md 39: a PUT into a protected segment -- mfc_do_transfer refuses and logs it */
++    if (cmd == MFC_PUT_CMD && spu_dma_prot_hit(ea32, size)) return 0;
+     if (!vm_base || (uint64_t)ea32 + (uint64_t)size > 0x100000000ull) return 0;
+     { extern uint8_t g_vm_page_bitmap[65536 / 8];
+       const uint32_t pg0 = ea32 >> 16, pg1 = (ea32 + size - 1) >> 16;
+--- /dev/null
++++ b/runtime/spu/spu_dma_protect.h
+@@ -0,0 +1,125 @@
++/*
++ * ps3recomp - SPU DMA write protection: the protected-segment table
++ * (docs/NOTES.md 39)
++ *
++ * A PS3 ELF's PT_LOAD p_flags carry SPU and RSX access bits beside the PPU's
++ * R/W/X: PF_SPU_X 0x100000, PF_SPU_W 0x200000, PF_SPU_R 0x400000 (RSX from
++ * 0x1000000 up). lv2 maps a segment without PF_SPU_W so that an SPU's MFC
++ * cannot store to it, and a real MFC faults on the first such PUT. The Amazing
++ * Spider-Man's .text PT_LOAD (0x00010000-0x011CDC68, p_flags 0x400005) is one;
++ * its .data/.bss (0x011D0000-0x015C63E8, 0x600006) is SPU-writable.
++ *
++ * The ELF loader (ppu_load_elf) hands every loaded PT_LOAD to
++ * spu_dma_protect_segment, which arms the ones without PF_SPU_W in the table
++ * here; spu_dma.h tests every SPU-originated write against it. Everything not
++ * in a PT_LOAD -- heap, stacks, RSX / IO memory -- is never in the table, nor
++ * is any segment of an ELF that sets none of the PS3 SPU/RSX bits (a homebrew
++ * or test ELF says nothing about SPU access).
++ *
++ * The table is one merged definition per program (selectany / weak, as
++ * g_spu_coh_bits), and the arming is inline: the loader fixtures that link
++ * ppu_loader.cpp without the SPU runtime, and the SPU fixtures that include
++ * spu_dma.h without the loader, both link, and see an empty table.
++ *
++ * SPU_DMA_PROTECT=0: nothing is armed (read once, at the first segment).
++ */
++#ifndef SPU_DMA_PROTECT_H
++#define SPU_DMA_PROTECT_H
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "spu_coh_bitmap.h"   /* SPU_COH_SHARED */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define SPU_DMA_PF_SPU_W   0x00200000u   /* p_flags: the SPUs may write */
++#define SPU_DMA_PF_PS3_ANY 0x0FF00000u   /* p_flags: any PS3 SPU / RSX permission bit */
++#define SPU_DMA_PROT_MAX   16
++
++typedef struct spu_dma_prot_seg {
++    uint32_t lo, hi;     /* [lo, hi) guest EA */
++    uint32_t p_flags;
++    uint32_t seg;        /* program-header index, for the log */
++} spu_dma_prot_seg;
++
++extern uint32_t g_spu_dma_prot_n;
++extern spu_dma_prot_seg g_spu_dma_prot[SPU_DMA_PROT_MAX];
++SPU_COH_SHARED uint32_t g_spu_dma_prot_n = 0;
++SPU_COH_SHARED spu_dma_prot_seg g_spu_dma_prot[SPU_DMA_PROT_MAX] = { { 0, 0, 0, 0 } };
++
++/* The protected segment [ea, ea+size) overlaps, or NULL. One load and, with
++ * this title's one armed segment, one compare per write. */
++static inline const spu_dma_prot_seg* spu_dma_prot_hit(uint32_t ea, uint32_t size)
++{
++    const uint32_t n = g_spu_dma_prot_n;
++    for (uint32_t i = 0; i < n; i++) {
++        const spu_dma_prot_seg* s = &g_spu_dma_prot[i];
++        if (size && ea < s->hi && (uint64_t)ea + size > s->lo) return s;
++    }
++    return 0;
++}
++
++static inline int spu_dma_protect_on(void)
++{
++    static int s_on = -1;
++    if (s_on < 0) { const char* e = getenv("SPU_DMA_PROTECT"); s_on = !(e && *e == '0'); }
++    return s_on;
++}
++
++/* A new main ELF: forget the previous image's segments. Called before any
++ * SPU runs. */
++static inline void spu_dma_protect_reset(void)
++{
++    __atomic_store_n(&g_spu_dma_prot_n, 0u, __ATOMIC_RELEASE);
++}
++
++/* One loaded PT_LOAD of `image` (program header `idx`, [vaddr, vaddr+memsz),
++ * its p_flags). ps3_bits: the ELF sets SPU_DMA_PF_PS3_ANY on at least one
++ * segment. Logs the decision; returns 1 if the segment was armed. */
++static inline int spu_dma_protect_segment(const char* image, unsigned idx, uint32_t vaddr,
++                                          uint64_t memsz, uint32_t p_flags, int ps3_bits)
++{
++    if (!memsz) return 0;
++    uint64_t end = (uint64_t)vaddr + memsz;
++    if (end > 0xFFFFFFFFull) end = 0xFFFFFFFFull;
++    const uint32_t hi = (uint32_t)end;
++    const char* const img = image ? image : "ELF";
++    if (!ps3_bits) {
++        fprintf(stderr, "[spu-dma-protect] %s seg%u 0x%08X-0x%08X p_flags=0x%X: the ELF carries no PS3 SPU/RSX"
++                        " permission bits -- not protected\n", img, idx, vaddr, hi, p_flags);
++        return 0;
++    }
++    if (p_flags & SPU_DMA_PF_SPU_W) {
++        fprintf(stderr, "[spu-dma-protect] %s seg%u 0x%08X-0x%08X p_flags=0x%X: SPU-writable\n",
++                img, idx, vaddr, hi, p_flags);
++        return 0;
++    }
++    if (!spu_dma_protect_on()) {
++        fprintf(stderr, "[spu-dma-protect] %s seg%u 0x%08X-0x%08X p_flags=0x%X: no SPU write permission,"
++                        " NOT protected (SPU_DMA_PROTECT=0)\n", img, idx, vaddr, hi, p_flags);
++        return 0;
++    }
++    const uint32_t n = g_spu_dma_prot_n;
++    if (n >= SPU_DMA_PROT_MAX) {
++        fprintf(stderr, "[spu-dma-protect] %s seg%u 0x%08X-0x%08X: table full (%u), NOT protected\n",
++                img, idx, vaddr, hi, (unsigned)SPU_DMA_PROT_MAX);
++        return 0;
++    }
++    g_spu_dma_prot[n].lo      = vaddr;
++    g_spu_dma_prot[n].hi      = hi;
++    g_spu_dma_prot[n].p_flags = p_flags;
++    g_spu_dma_prot[n].seg     = idx;
++    __atomic_store_n(&g_spu_dma_prot_n, n + 1u, __ATOMIC_RELEASE);   /* the entry first, then the count */
++    fprintf(stderr, "[spu-dma-protect] %s seg%u 0x%08X-0x%08X p_flags=0x%X: no SPU write permission --"
++                    " SPU DMA writes refused (docs/NOTES.md 39)\n", img, idx, vaddr, hi, p_flags);
++    return 1;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* SPU_DMA_PROTECT_H */
+--- a/runtime/spu/spu_drain.c
++++ b/runtime/spu/spu_drain.c
+@@ -507,6 +507,10 @@
+         fprintf(stderr, "\n");
+         fflush(stderr);
+     }
++    /* docs/NOTES.md 39: a SPURS job ends as a failed job (logged with its
++     * descriptor by spurs_job.c); returns for any other context. */
++    { extern void spurs_job_fail_stop(spu_context*, const char*, uint32_t);
++      spurs_job_fail_stop(ctx, "host call depth guard", (uint32_t)ctx->pc & SPU_LS_MASK); }
+     { extern void spu_halt(spu_context*); spu_halt(ctx); }
+ }
+ 
+--- a/runtime/spu/spurs_job.c
++++ b/runtime/spu/spurs_job.c
+@@ -46,6 +46,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>       /* timespec_get (spurs_job_fail_report) */
+ #if defined(_MSC_VER) || defined(_WIN32)
+ #  include <malloc.h>   /* _aligned_malloc */
+ #endif
+@@ -205,6 +206,139 @@
+ /* The CellSpurs EA in the kernel context (LS 0x1C0, u64); set by cellSpursInitialize. */
+ uint32_t g_spurs_job_spurs_ea;
+ 
++/* ---- failed jobs (docs/NOTES.md 39) ---------------------------------------
++ * A job that runs on garbage parameters asserts (a lifted halt instruction),
++ * or branches to local store the lifter never saw -- The Amazing Spider-Man's
++ * image 114 at LS 0x30000 / 0x39182 / 0x105BC, after which SPU_INTERP_UNLIFTED
++ * interpreted whatever an earlier job left there, the drain resumed the lifted
++ * code on top, and the job's output loop DMA'd its own local store over the
++ * title's .text, .data and heap. On hardware the SPU stops at the halt or the
++ * stray branch.
++ *
++ * SPURS_JOB_FAIL_STOP (read once):
++ *   1 (default)  a job ends at a HALT that is not its completion (a halt
++ *                instruction, lifted or interpreted), at a branch to LS with no
++ *                lifted code outside its binary or into the guarded high LS
++ *                (spu_indirect_branch), at an unresolved branch, at the host
++ *                call-depth guard, and at a DMA write SPU_DMA_PROTECT refused;
++ *   2            the same, except that a refused DMA write is only refused;
++ *   0            off: none of the above, and no FAIL-STOP log.
++ * Ending a job is what a halted SPU job is to its chain: spu_halt longjmps to
++ * spu_run_with_halt in spu_run_spurs_job, which returns 0 like every other run,
++ * cleans the context up, and jc_run_one_job releases its SPU number; the chain
++ * goes on with its next command. Each failed job is logged once, after its run
++ * (spurs_job_fail_report): job EA, image, why, pc, lr, the first 0x30 bytes of
++ * its descriptor (and the copy taken at dispatch when the PPU has rewritten
++ * it since), and the local store at the failing pc. */
++extern void spu_halt(spu_context*);
++static int s_job_fail_mode = -1;
++static int spurs_job_fail_mode(void)
++{
++    int m = s_job_fail_mode;
++    if (m < 0) {
++        const char* e = getenv("SPURS_JOB_FAIL_STOP");
++        m = (e && *e) ? atoi(e) : 1;
++        if (m != 0 && m != 2) m = 1;
++        s_job_fail_mode = m;
++    }
++    return m;
++}
++/* The job this host thread is running (a job run from inside another one's
++ * run saves and restores the outer record). */
++typedef struct spurs_job_run {
++    spu_context* ctx;                /* NULL = no job on this thread */
++    uint32_t job_ea, size_bin, desc_ls;
++    uint32_t fail_pc, fail_lr;
++    char     why[96];                /* first failure; "" = none */
++} spurs_job_run;
++static SPURS_JOB_TLS spurs_job_run t_job_run;
++
++/* The job EA `c` is running on this thread, 0 = not a SPURS job (spu_dma.h logs it). */
++uint32_t spurs_job_ea_of(const spu_context* c)
++{
++    return (c && c == t_job_run.ctx) ? t_job_run.job_ea : 0;
++}
++/* End of the job's lifted binary when `c` runs a job and SPURS_JOB_FAIL_STOP is
++ * on, else 0 (spu_indirect_branch's unlifted-target test). */
++uint32_t spurs_job_bin_end(const spu_context* c)
++{
++    if (!c || c != t_job_run.ctx || !spurs_job_fail_mode()) return 0;
++    return t_job_run.size_bin;
++}
++/* End the job `c` runs, as a halted SPU (no return). Returns at once for any
++ * other context, or with SPURS_JOB_FAIL_STOP=0. No lock may be held. */
++void spurs_job_fail_stop(spu_context* c, const char* why, uint32_t pc)
++{
++    if (!c || c != t_job_run.ctx || !spurs_job_fail_mode()) return;
++    if (!t_job_run.why[0]) {
++        snprintf(t_job_run.why, sizeof t_job_run.why, "%s", (why && *why) ? why : "?");
++        t_job_run.fail_pc = pc & SPU_LS_MASK;
++        t_job_run.fail_lr = c->gpr[0]._u32[0] & SPU_LS_MASK;
++    }
++    c->status = SPU_STATUS_STOPPED_BY_HALT;
++    spu_halt(c);   /* longjmps to spu_run_with_halt; returns only if no landing pad is armed */
++}
++/* spu_dma.h's failure exit for a refused write (SPURS_JOB_FAIL_STOP=1 only). */
++static void spurs_job_dma_refused(spu_context* c, const char* why, uint32_t pc)
++{
++    if (spurs_job_fail_mode() == 1) spurs_job_fail_stop(c, why, pc);
++}
++extern uint32_t (*volatile g_spu_dma_job_ea_hook)(const spu_context*);
++extern void (*volatile g_spu_dma_job_fail_hook)(spu_context*, const char*, uint32_t);
++
++static long long spurs_job_ms_now(void)
++{
++    struct timespec ts;
++    timespec_get(&ts, TIME_UTC);
++    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++/* Once per failed job, after its run (the local store is still the job's).
++ * The first 64 in full, then one count every 5 s at most. */
++static void spurs_job_fail_report(const spu_context* c, int image_id)
++{
++    static volatile long long s_n, s_sum_ms;
++    const long long n = __atomic_add_fetch(&s_n, 1, __ATOMIC_RELAXED);
++    const spurs_job_run* r = &t_job_run;
++    const int rec = r->why[0] != 0;
++    /* A lifted halt does not store its pc: the [spu] HALT-ASSERT line just
++     * before names it, and pc here is the last dispatched one. */
++    const char* why = rec ? r->why : "HALT instruction (pc = last dispatch; see HALT-ASSERT)";
++    const uint32_t pc = rec ? r->fail_pc : ((uint32_t)c->pc & SPU_LS_MASK);
++    const uint32_t lr = rec ? r->fail_lr : (c->gpr[0]._u32[0] & SPU_LS_MASK);
++    if (n > 64) {
++        const long long now = spurs_job_ms_now();
++        long long last = __atomic_load_n(&s_sum_ms, __ATOMIC_RELAXED);
++        if (now - last >= 5000 &&
++            __atomic_compare_exchange_n(&s_sum_ms, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++            fprintf(stderr, "[spurs-job] FAIL-STOP: %lld failed jobs so far; latest job=0x%08X img=%d"
++                            " why=\"%s\" pc=0x%05X\n", n, r->job_ea, image_id, why, pc);
++        return;
++    }
++    fprintf(stderr, "[spurs-job] FAIL-STOP job=0x%08X img=%d why=\"%s\" pc=0x%05X lr=0x%05X -- ended as a"
++                    " halted job, chain continues (#%lld, docs/NOTES.md 39)\n",
++            r->job_ea, image_id, why, pc, lr, n);
++    fprintf(stderr, "[spurs-job]   desc@0x%08X now:", r->job_ea);
++    for (uint32_t o = 0; o < JH_SIZE; o += 4) fprintf(stderr, " %08X", g32(r->job_ea + o));
++    fputc('\n', stderr);
++    /* The copy staged at dispatch (LS desc_ls), when the guest's differs: the
++     * PPU rewrote the descriptor while the job ran (or the job overwrote it). */
++    if (memcmp(c->ls + r->desc_ls, vm_base + r->job_ea, JH_SIZE) != 0) {
++        const uint8_t* q = c->ls + r->desc_ls;
++        fprintf(stderr, "[spurs-job]   desc at dispatch (LS 0x%05X):", r->desc_ls);
++        for (uint32_t o = 0; o < JH_SIZE; o += 4)
++            fprintf(stderr, " %02X%02X%02X%02X", q[o], q[o+1], q[o+2], q[o+3]);
++        fputc('\n', stderr);
++    }
++    if (rec) {
++        const uint32_t a = pc & ~3u;
++        fprintf(stderr, "[spurs-job]   LS[0x%05X]:", a);
++        for (uint32_t o = 0; o < 32 && a + o + 3 < SPU_LS_SIZE; o += 4)
++            fprintf(stderr, " %02X%02X%02X%02X", c->ls[a+o], c->ls[a+o+1], c->ls[a+o+2], c->ls[a+o+3]);
++        fprintf(stderr, " (job binary 0..0x%X)\n", r->size_bin);
++    }
++    fflush(stderr);
++}
++
+ /* ---- reusable job contexts ----------------------------------------------
+  * A job used to cost four 256 KB passes before its first instruction: calloc a
+  * staging LS, memset a fresh stack spu_context (which embeds its own LS), copy
+@@ -577,6 +711,21 @@
+     /* ---- enter the job -------------------------------------------------- */
+     /* The context was reset (jctx_reset) and its LS built in place above. */
+     c->image_id = image_id;
++    /* docs/NOTES.md 39: this thread's job record (SPURS_JOB_FAIL_STOP and the
++     * job EA in spu_dma.h's DMA-protection logs). */
++    spurs_job_run outer_run = { 0 };
++    const int nested_run = t_job_run.ctx != 0;
++    if (nested_run) outer_run = t_job_run;
++    t_job_run.ctx      = c;
++    t_job_run.job_ea   = job_ea;
++    t_job_run.size_bin = size_bin;
++    t_job_run.desc_ls  = desc_ls;
++    t_job_run.fail_pc  = t_job_run.fail_lr = 0;
++    t_job_run.why[0]   = 0;
++    if (!g_spu_dma_job_ea_hook) {
++        g_spu_dma_job_fail_hook = spurs_job_dma_refused;
++        g_spu_dma_job_ea_hook   = spurs_job_ea_of;
++    }
+     /* SPU stack grows down. A function saves its link register in its
+      * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
+      * above $sp. The cache buffers start right at stack_top: with $sp at
+@@ -614,6 +763,16 @@
+ #else
+     spu_run_with_halt(entry, c);
+ #endif
++    /* docs/NOTES.md 39: a failed job -- ended by spurs_job_fail_stop, or by a
++     * halt instruction (status HALT; jobs end by returning to SPU_JOB_RETURN_LS
++     * or LS 0, which leave it alone) -- is logged once. It then completes below
++     * exactly as any halted job does. The second-lap heqi halt in the note
++     * above predates the SPU_JOB_RETURN_LS link; were one to recur it would be
++     * logged here, and its job would end just as before. */
++    if (spurs_job_fail_mode() && (t_job_run.why[0] || c->status == SPU_STATUS_STOPPED_BY_HALT))
++        spurs_job_fail_report(c, image_id);
++    if (nested_run) t_job_run = outer_run;
++    else            t_job_run.ctx = 0;
+ 
+     /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
+      * the SPU printf service, NOT query results -- value 0x83C0 from the sound
