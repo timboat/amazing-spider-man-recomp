@@ -224,7 +224,7 @@ came from the DS checkout's .venv.
       `PS3_FS_HIDE` takes `*.ext` suffixes now.
     - **Rendering:** world washed out/grey, striped (mis-swizzled?) textures on the loading screen, menu panels
       opaque black instead of translucent (user report), some images show a blue placeholder.
-    - **Saves:** "Bad Save Game Version" on a fresh profile.
+    - **Saves:** "Bad Save Game Version" on a fresh profile (fixed: NOTES 54).
 
 22. **Graphics fixes (multi-agent analysis of captured frames + draw CSV, then confirmed in game):**
     - Alpha-test reference decoded with the wrong surface-format codes (rsx_fp_alpha_ref tested 14/15/16; the fp16 /
@@ -835,6 +835,24 @@ came from the DS checkout's .venv.
       its chain's jobs, queue-9 pushes/receives and SPU halts and prints it at the first stacked notify / halt; on
       in every run since: not recurred in 8 long traced runs (the stacked notify only in grace4, untraced).
     - Tools: tools/run_proton.sh SM_EXE=<exe> (run another build), tools/gameplay_route.sh FD_MENUS_ONLY=1.
+
+54. **Saving and loading work (2026-12-06).** Every new profile used to get "Bad Save Game Version" (Delete File /
+    Continue without saving) and no save was ever written. The game's title check calls cellSaveDataAutoLoad2; with
+    no save its stat callback answers ERR_NODATA, and the runtime then returned CELL_OK -- a first-boot workaround
+    for flOw -- so the game took the load as done, checked the version in its still-empty buffer and called it bad.
+    AutoLoad2 now returns the SDK's CELL_SAVEDATA_ERROR_NODATA (flOw's non-_2 AutoLoad keeps the workaround;
+    PS3_SAVEDATA_NODATA_OK=1 brings it back for AutoLoad2).
+    - Headless: a fresh profile goes from the title straight to the main menu (NEW GAME / SETTINGS / EXTRAS). New
+      Game creates the save with AutoSave2 (PARAM.SFO, ICON0.PNG, the 50 KB GAMEDATA) and saves again at
+      checkpoints. Next boot: AutoLoad2 reads GAMEDATA, the menu shows CONTINUE, and CONTINUE resumes in gameplay
+      at the last checkpoint (01_Tower_040_Lab in the test) without the intro rooms.
+    - Saves live in gamedata/dev_hdd0/home/00000001/savedata/BLUS30828SM2012_SAVE (gitignored).
+    - tools/gameplay_route.sh accepts the main menu as well as the old dialog (save_dialog_rows.py also measures the
+      menu's black top band and prompt bar). It drives New Game, so delete or move the save first to replay the
+      intro route from the start.
+    - tools/run_proton.sh now turns the two flip settings on by default (GCM_FLIP_VSYNC_IMMEDIATE=1,
+      GCM_FIFO_CATCHUP_BYTES=0x1000000) after the user's TV play-test: title to QuarantineRoom in 4.5 min, mostly
+      55-60 fps, 32-49 in the Lab / PathSeparation rooms, no asserts or stalls.
 
 ## Next steps
 

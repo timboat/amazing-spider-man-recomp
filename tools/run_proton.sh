@@ -48,6 +48,10 @@ fi
 # A self-JUMP park in the command stream is an SPU job's command-buffer hole until the job fills it. The 50 ms
 # default grace resynced past holes in the heaviest rooms (~70 ms frames) and the game stalled (docs/NOTES.md 53).
 export GCM_PARK_GRACE_MS=${GCM_PARK_GRACE_MS:-2000}
+# Flip timing (docs/NOTES.md 52/53): flips complete when executed, and the FIFO drain stops at every flip even with
+# the next frame already queued. Play-tested on the TV 2026-12-06 (title to QuarantineRoom, mostly 55-60 fps).
+export GCM_FLIP_VSYNC_IMMEDIATE=${GCM_FLIP_VSYNC_IMMEDIATE:-1}
+export GCM_FIFO_CATCHUP_BYTES=${GCM_FIFO_CATCHUP_BYTES:-0x1000000}
 for kv in "$@"; do export "$kv"; done
 [ "${SM_MOVIES:-1}" = 0 ] && export PS3_FS_HIDE="${PS3_FS_HIDE:-*.usm}"
 # SM_MOTION_BLUR=<factor> (default 1 = as the game draws it): strength of the camera motion blur, which smears the

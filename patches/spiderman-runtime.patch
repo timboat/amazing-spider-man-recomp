@@ -1957,6 +1957,35 @@
  /* cellSpursShutdownJobChain(CellSpursJobChain*) -- the other half of the pair.
   *
   * A title that starts a chain with Run/Kick ends it with Shutdown, then blocks
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -1419,9 +1419,24 @@
+      * and a real title handles it; that flОw does not is a bug somewhere in
+      * its MODE_AUTO_LOAD state machine we have not tracked down. Keep the
+      * compat return until that is understood -- it was dropped once already
+-     * in the fold merge and cost a boot regression. */
++     * in the fold merge and cost a boot regression.
++     *
++     * flОw calls the old non-_2 cellSaveDataAutoLoad (below), which keeps the
++     * compat return. Here the SDK return is the default: The Amazing
++     * Spider-Man (AutoLoad2) took CELL_OK as "loaded", checked the version in
++     * its still-empty buffer and showed "Bad Save Game Version" on every new
++     * profile, so it never created a save. PS3_SAVEDATA_NODATA_OK=1 restores
++     * the compat return for AutoLoad2 too. */
+     s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
+-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
++    static int nodata_ok = -1;
++    if (nodata_ok < 0) {
++        const char* e = getenv("PS3_SAVEDATA_NODATA_OK");
++        nodata_ok = (e && *e && *e != '0') ? 1 : 0;
++    }
++    if (r == CELL_SAVEDATA_ERROR_NODATA)
++        printf("[cellSaveData] AutoLoad2: no save -> %s\n",
++               nodata_ok ? "CELL_OK (PS3_SAVEDATA_NODATA_OK)" : "CELL_SAVEDATA_ERROR_NODATA");
++    return (nodata_ok && r == CELL_SAVEDATA_ERROR_NODATA) ? CELL_OK : r;
+ }
+ 
+ s32 cellSaveDataDelete2(u32 container)
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -12,12 +12,17 @@

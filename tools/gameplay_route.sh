@@ -6,7 +6,7 @@
 # $EVERY frames from $FROM -- needed for the menus, so keep FROM <= 300; sd = surface dumps; run_err.txt).
 #   EVERY=20 FROM=300 SURF_AT="300 304 308" tools/gameplay_route.sh walk1 345 SPURS_JOBLIST_PAR=1
 # SURF_AT: script seconds at which every surface drawn that frame is dumped (LD_PRESENT_SURF_DUMP).
-# FD_MENUS_ONLY=1 (perf runs; render plan 0b): frame dumps only until "continue-without-saving" -- the gate file
+# FD_MENUS_ONLY=1 (perf runs; render plan 0b): frame dumps only until the main menu -- the gate file
 # $O/fdgate (LD_FRAME_DUMP_GATE) exists from launch and is deleted there. Unset: dumps all run long, as before.
 # The R1 stall of NOTES 46 hits about every other run with parallel job lists; SPURS_JOBLIST_PAR=1 avoids it.
 R="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,22 +30,24 @@ put() { # wait until the file is consumed (empty), then write the next command
 T0=$(date +%s); TS=$T0
 at() { local now=$(( $(date +%s) - T0 )); [ $1 -gt $now ] && sleep $(( $1 - now )); }
 # menus: the title / press start / main menu (same timings as the old routes)
-# Boot timing varies run to run, so the title and the save dialog are driven closed-loop on the frame dumps.
-# The save check fails (ERR_NODATA -> "Bad Save Game Version": Delete File / Continue without saving).
-# dlg.py measures the two rows: START every 4 s until the dialog is up, DOWN until Continue is lit, then X.
+# Boot timing varies run to run, so the title and the save check are driven closed-loop on the frame dumps:
+# START every 4 s until the main menu is up. A fresh profile goes straight to the menu (NOTES 54); a save from an
+# older build may still bring up "Bad Save Game Version" (Delete File / Continue without saving): DOWN until
+# Continue is lit, then X. save_dialog_rows.py measures the rows (and the menu's black top band and prompt bar).
 DLG=$R/tools/save_dialog_rows.py; st=none; last=0
 dstate() { local f; f=$(ls -t "$O/fd"/*.ppm 2>/dev/null | sed -n 2p); [ -n "$f" ] || { echo none; return; }
-  python3 -I "$DLG" "$f" | awk '{d=$3; c=$5; b=$7; if (b<5 && c>60 && d<30) print "cont"; else if (b<5 && d>60 && c<30) print "del"; else print "other"}'; }
+  python3 -I "$DLG" "$f" | awk '{d=$3; c=$5; b=$7; t=$9; p=$11; if (b<5 && c>60 && d<30) print "cont"; else if (b<5 && d>60 && c<30) print "del"; else if (t<5 && p>28 && p<42) print "menu"; else print "other"}'; }
 at 12
 for ((k = 0; k < 400; k++)); do
   st=$(dstate); now=$(( $(date +%s) - T0 )); echo "$now s $st" >> "$O/route.txt"
   if [ "$st" = cont ]; then put 0x4000; break; fi
+  if [ "$st" = menu ]; then break; fi
   if [ "$st" = del ]; then put 0x0040; sleep 2.5; continue; fi
   if [ $((now - last)) -ge 4 ]; then put 0x0008; last=$now; fi
   sleep 0.5
 done
 off=$(( $(date +%s) - T0 - 28 )); [ $off -gt 0 ] && T0=$((T0 + off))
-echo "continue-without-saving at $(( $(date +%s) - T0 )) s (shift ${off}s)" >> "$O/route.txt"
+echo "menu ($st) at $(( $(date +%s) - T0 )) s (shift ${off}s)" >> "$O/route.txt"
 if [ ${#FDGATE[@]} -gt 0 ]; then rm -f "$O/fdgate"; echo "frame dumps off (FD_MENUS_ONLY)" >> "$O/route.txt"; fi
 at 40; put 0x4000; at 55; put 0x4000
 at 70; put 0x4000; at 90; put 0x4000; at 110; put 0x0008; at 150; put 0x4000
