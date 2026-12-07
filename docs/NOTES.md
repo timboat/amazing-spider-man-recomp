@@ -874,6 +874,69 @@ came from the DS checkout's .venv.
       * SMAA at 2x: smooth edges after the downsample; fps the same in every case (~31.5).
     - The game draws its own FXAA in its post shaders; PS3_AA adds ours on top.
 
+56. **Lab scene 31 -> ~38 fps: SPU numbers per SPURS instance, no usleep spin (2026-12-06, headless).** Bench: Continue
+    from a save into 01_Tower_040_Lab, player still, fps averaged over 40 s of LD_PRESENT_LOG (one run each,
+    run-to-run spread about +-0.8 fps).
+    - Wake-up experiments first (all within noise of the 31.3 baseline): GCM_TAIL_POLL_US=50 + GCM_VFLIP_TIMEOUT_MS=200
+      31.8, PS3_FIFO_IDLE_US=250 31.2. So the render thread's two 4 ms idle timeouts per frame were not on the
+      critical path. Burning 0.3 ms per Ak (audio) job cost 2.7 fps (28.6): the audio chain was.
+    - PS3_USLEEP_SPIN_US=0 (now the default in tools/run_proton.sh): 33.7 / 33.6 vs 31.8 / 31.3; =50 gives nothing.
+      The main thread's usleep(30) waits on the Graphics chains (func_000B1FD0, the flip-status poll) spun on
+      SwitchToThread for a whole core; with the knob they sleep in Wine's NtDelayExecution. ppu main 99% -> 30% CPU.
+    - The game has two SPURS instances, "GoliathInst" (5 SPUs) and "AudioInst" (1 SPU: the Ak chain and the three
+      streaming chains). The runtime had ONE pool of SPU numbers for every chain, so audio jobs running as SPU 0 of
+      AudioInst held SPU 0 of GoliathInst, one of the three numbers the "Graphics (RSX)" chains may use
+      (priorities 01 01 09). cellSpurs.c now keeps a pool per instance (the chain's spurs EA from
+      CreateJobChain(WithAttribute), logged as "spurs 0x... (SPU pool N)"); PS3_SPU_POOL_GLOBAL=1 = the old single
+      pool. 33.5 (global) -> 37.1 / 37.1 (per instance), with the spin off.
+    - Also (each within noise, kept because they are free): a job's binary fingerprint is computed before it takes its
+      SPU number and handed to the dispatch (spu_workload_job_fingerprint memo; SPU_FP_PREHASH=0 = off); among SPU
+      numbers of equal priority a job takes the one the fewest chains may use, so the 2..4 chains stop taking 2 first
+      (PS3_SPU_TIEBREAK=0 = lowest number); jc_spu_release wakes only when someone waits; a per-job shared log
+      counter no longer bumps. Four runs with all of it: 36.7, 38.1, 36.4 (tie-break off), 37.6 (prehash off).
+      A review (3 reviewers + verifiers) found two latent issues, fixed: pool slots of a finalized instance are
+      reused and nSpus re-read; the stall dumps hash with spu_workload_job_fingerprint_peek (no memo).
+    - Profile at 38 fps (lab3): rsx render 79.5% busy (~20.7 ms/frame: vertex fetch ~27%, FIFO walk ~17%, per-draw
+      state ~17%, driver ~14%), job threads ~3.5 cores (fingerprint hash still 7.6% of it, copies ~10.6%).
+
+57. **Lab scene ~38 -> ~40.7 fps; what sets the frame; the gameplay hang; share mode audited (2026-12-06/07, headless).**
+    - Delay probes at 38 fps (clean 10 s windows only): +3 ms per frame on the render thread (PS3_BURN_DRAIN_US=3000)
+      changes nothing (render has >= 3 ms of slack); +2 us per 314DE job costs +1.6 ms per frame (sensitivity ~0.8);
+      +8 us per 3F38 job ~0. So the three "Graphics (RSX)" SPU numbers still set the frame: ~2010 jobs per number
+      per frame at ~13 us per job cycle (body ~7.3 + runtime ~2.5-3 + hand-off gap).
+    - A1, fused copy+compare (spu_workload.c, spurs_job.c): the per-job 64-bit fingerprint of the whole job binary is
+      gone. The registry keeps an immutable clean copy of each identified binary; the LS copy of a job compares
+      against it in the same pass (AVX2 when the CPU has it, else SSE2/NEON/scalar); equal -> that entry, no hash.
+      Otherwise the other candidate, then a hash of the LS copy. Per-thread job context slot in front of the global
+      pool. SPU_FP_FUSED=0 = old path; SPU_FP_VERIFY=1 also computes the old fingerprint: 22.6 M jobs, 0 mismatches.
+      38.4 -> 39.5 fps (A1 off vs on, same build).
+    - B5: packed 11:11:10 normals (CMP32) decode through tables filled with the old division (bit-identical,
+      exhaustive test) instead of divps. Within noise now (the render thread is not critical); LD_CMP32_LUT=0 = old.
+    - A2, sticky SPU numbers (cellSpurs.c jl_work): a JOBLIST thread keeps its number for up to 4 consecutive entries
+      of its own list (SPURS_JL_STICKY=K, 0/1 = old), yields early to a better-priority or walker waiter; one
+      condition variable and waiter count per pool (PS3_SPU_POOL_CV=0 = one). A review found and fixed a deadlock of
+      the "polite re-acquire" under SPURS_JL_STICKY_YIELD=2. A3a: coherency list nodes from a free list instead of a
+      malloc/free per job (SPU_COH_EMBED=0 = old). 40.7 / 40.8 fps (all on), 40.3 (sticky off), 39.7 (A3a off).
+    - Share mode (SPURS_RSX_SHARE=2) is slower (35.5) and NOT safe as implemented: an audit of the lifted 314DE/C7BD/
+      71C3 code found the SPU id only selects a 128-byte ring-allocator line (rings of 3x8 MB, labels 0x48-0x4A; 71C3:
+      3x3 MB, labels 0x41-0x43), but Edge's per-SPU ring needs allocation order == FIFO release order on each number.
+      Two sharers can allocate out of order; when the ring is near full the allocator then frees a block the RSX has
+      not read yet (corrupt vertex data). A safe version needs a per-number ticket in claim order. Also: the line lock
+      is held across the label poll (plain GET), and it is a no-op outside _WIN32.
+    - The gameplay hang: one probe run (+2 us per 314DE job) stopped at a frame with every chain parked at a guard,
+      no SPU number held, main in func_000B1FD0's usleep(30) poll (lr 0x000B25F8) of a job-chain manager's lap status
+      word. Not caused by today's changes: under the same probe the old single pool stalled in 1 of 2 runs, the
+      per-instance pools in 0 of 3 (and 0 of 3 more with an 8 us probe on the old pool). The runtime's guard/urgent
+      state was clean (nothing pending, notifies == consumes), so it is the guest's lap protocol losing a status
+      write (func_000B2404 clears the previous lap's word without waiting, unlike B20CC/B2654 -- a suspect, not
+      proven). The watchdog now prints r30/r31 for every guest thread and, for a thread in that poll, the polled word
+      and the manager object (0xA0 bytes), so the next hang names the chain and the lap.
+    - Plan for the rest (multi-agent analysis): with one job per SPU number the job side tops out around 50-55 fps
+      after the remaining overhead items (calling convention of lifted SPU functions without the Win64 XMM saves,
+      cheaper drain/IRQ checks); 60 needs either a safe share mode (tickets) or faster 314DE bodies (dead-store
+      elimination in the SPU lifter), and then the render thread (20.7 ms/frame) needs ~5 ms of trims plus a deferred
+      D3D12 recording thread. Heavier rooms will stay below 60 for now.
+
 ## Next steps
 
 1. On a PC without the power problem: rebuild with the recipe above. Lift the 29 KB job (re-dump it). Then see whether

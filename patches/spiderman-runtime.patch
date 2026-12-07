@@ -238,44 +238,53 @@
  static struct {
      u32 jc_ea;        /* CellSpursJobChain EA (0 = free) */
      u32 entry_ea;     /* first command word EA */
-@@ -2350,6 +2399,9 @@
+@@ -2350,7 +2399,14 @@
      u16 max_grab;
      int run_count;
      volatile long running;   /* 1 while a host thread walks this chain */
 +    u8 prio[8];              /* per-SPU priority table (0 = may not run there); all 0 = unknown */
 +    volatile long run_seq;   /* bumped by every Run/Kick, coalesced or not: an urgent redirect waits for it (NOTES 42) */
 +    char name[32];           /* CreateJobChainWithAttribute's name ("" if none): SPURS_JOB_BATCH_CHAINS matches it */
++    u32 spurs_ea;            /* the CellSpurs instance the chain was created on */
++    int pool;                /* its SPU-number pool (jc_pool_for, one per instance) */
  } s_jobchains[MAX_JOBCHAINS];
++static int jc_pool_for(u32 spurs_ea);
++static void jc_pool_recount(void);
  
  static void jc_dump_commands(const char* tag, u32 ea, int max_words)
-@@ -2408,7 +2460,7 @@
+ {
+@@ -2408,7 +2464,7 @@
  
  /* Register (or re-register) a job chain handle. Shared by both Create forms. */
  static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
 -                       const char* who)
-+                       const char* who, u32 prio_ea)
++                       const char* who, u32 prio_ea, u32 spurs_ea)
  {
      for (int i = 0; i < MAX_JOBCHAINS; i++) {
          if (!s_jobchains[i].jc_ea || s_jobchains[i].jc_ea == jc_ea) {
-@@ -2417,6 +2469,10 @@
+@@ -2417,6 +2473,14 @@
              s_jobchains[i].size_desc = size_desc;
              s_jobchains[i].max_grab  = max_grab;
              s_jobchains[i].run_count = 0;
 +            for (int k = 0; k < 8; k++) s_jobchains[i].prio[k] = prio_ea ? vm_base[prio_ea + k] : 0;
-+            printf("[cellSpurs] %s: chain 0x%08X slot %d SPU priorities %u %u %u %u %u %u %u %u\n", who, jc_ea, i,
++            s_jobchains[i].spurs_ea = spurs_ea;
++            s_jobchains[i].pool = jc_pool_for(spurs_ea);
++            jc_pool_recount();
++            printf("[cellSpurs] %s: chain 0x%08X slot %d spurs 0x%08X (SPU pool %d) SPU priorities %u %u %u %u %u %u %u %u\n",
++                   who, jc_ea, i, spurs_ea, s_jobchains[i].pool,
 +                   s_jobchains[i].prio[0], s_jobchains[i].prio[1], s_jobchains[i].prio[2], s_jobchains[i].prio[3],
 +                   s_jobchains[i].prio[4], s_jobchains[i].prio[5], s_jobchains[i].prio[6], s_jobchains[i].prio[7]);
              return CELL_OK;
          }
      }
-@@ -2451,8 +2507,16 @@
+@@ -2451,8 +2515,16 @@
             (u32)jc_ea, entry, sd_mg >> 16, sd_mg & 0xFFFFu,
             name_ea ? (const char*)(vm_base + name_ea) : "-");
  
 -    return jc_register((u32)jc_ea, entry, (u16)(sd_mg >> 16), (u16)(sd_mg & 0xFFFFu),
 -                       "CreateJobChainWithAttribute");
 +    const s32 jrc = jc_register((u32)jc_ea, entry, (u16)(sd_mg >> 16), (u16)(sd_mg & 0xFFFFu),
-+                                "CreateJobChainWithAttribute", (u32)attr_ea + JCATTR_PRIORITY);
++                                "CreateJobChainWithAttribute", (u32)attr_ea + JCATTR_PRIORITY, (u32)spurs_ea);
 +    if (name_ea && name_ea < 0x10000000u)
 +        for (int i = 0; i < MAX_JOBCHAINS; i++)
 +            if (s_jobchains[i].jc_ea == (u32)jc_ea) {
@@ -287,25 +296,24 @@
  }
  
  /* cellSpursCreateJobChain -- the no-attribute form, and the one the WWS job
-@@ -2474,7 +2538,7 @@
+@@ -2474,7 +2546,6 @@
                              u64 prio_ea, u32 maxContention,
                              u32 autoRequestSpuCount)
  {
 -    (void)spurs_ea; (void)prio_ea;
-+    (void)spurs_ea;
      if (!jc_ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
  
      static int _n = 0;
-@@ -2487,7 +2551,7 @@
+@@ -2487,7 +2558,7 @@
              jc_dump_commands("CreateJobChain", (u32)entry_ea, 16);
      }
      return jc_register((u32)jc_ea, (u32)entry_ea, (u16)sizeJobDescriptor,
 -                       (u16)maxGrabbedJob, "CreateJobChain");
-+                       (u16)maxGrabbedJob, "CreateJobChain", (u32)prio_ea);
++                       (u16)maxGrabbedJob, "CreateJobChain", (u32)prio_ea, (u32)spurs_ea);
  }
  
  /* ---------------------------------------------------------------------------
-@@ -2515,7 +2579,186 @@
+@@ -2515,14 +2586,336 @@
      JH_SIZE          = 0x30,
  };
  
@@ -325,10 +333,22 @@
 + * given back when the job ends. SPURS_JOB_SPU_NUM=<n> still forces one number.
 + * -----------------------------------------------------------------------*/
 +uint32_t g_spurs_job_nspus;          /* set by cellSpursInitialize (biggest instance) */
-+static volatile long s_spu_busy;     /* bit n = SPU n holds a job */
++/* One pool per SPURS instance: each instance owns its own SPUs on hardware, so the 1-SPU "AudioInst" chains
++ * (SPU 0 of that instance) must not hold SPU 0 of "GoliathInst" away from its Graphics (RSX) chains (they ran
++ * as one global pool until NOTES 56). PS3_SPU_POOL_GLOBAL=1 restores the single pool. */
++#define SPU_POOLS 4
++static volatile long s_spu_busy[SPU_POOLS];  /* bit n = SPU n of that pool holds a job */
++static u32 s_pool_ea[SPU_POOLS], s_pool_n[SPU_POOLS]; static int s_npools;
++/* How many registered chains of the pool may use each SPU number. Among numbers of equal priority a job takes
++ * the one the fewest chains may use: the 2..4 chains (Graphics (PPU), Animation, Physics, ...) used to take 2 first,
++ * the Graphics (RSX) chains' third number, with 3 and 4 idle (NOTES 56). PS3_SPU_TIEBREAK=0: lowest number. */
++static u8 s_pool_dem[SPU_POOLS][8];
 +#ifdef _WIN32
 +static SRWLOCK s_spu_pool_lock = SRWLOCK_INIT;
-+static CONDITION_VARIABLE s_spu_pool_cv = CONDITION_VARIABLE_INIT;
++/* One wait queue per pool (indexed by jc_pool_wq): a release in the audio pool woke every Graphics waiter and the
++ * reverse. PS3_SPU_POOL_CV=0 = the old single queue (slot 0 for every pool). */
++static CONDITION_VARIABLE s_spu_pool_cv[SPU_POOLS] = { CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT,
++                                                       CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT };
 +#define POOL_LOCK()   AcquireSRWLockExclusive(&s_spu_pool_lock)
 +#define POOL_UNLOCK() ReleaseSRWLockExclusive(&s_spu_pool_lock)
 +#else
@@ -353,9 +373,120 @@
 +{
 +    return fp == 0x314DE8210599D96Eull || fp == 0xC7BD959533601EC2ull || fp == 0x71C3FEDC068F0BECull;
 +}
-+static volatile long s_spu_waiters; static volatile u32 s_spu_wait_jc;   /* stall dump (spurs_debug_dump) */
-+static int s_spu_share_cnt[8];       /* holders of a shared number (under s_spu_pool_lock) */
-+static volatile long s_spu_pool_ver; /* bumped by every release: a waiter sleeps only if nothing changed */
++/* Waiters asleep per wait queue (jc_pool_wq; under s_spu_pool_lock): a release wakes its queue only if one sleeps.
++ * s_spu_wait_jc: the last chain that waited in each pool (stall dump). */
++static volatile long s_spu_waiters[SPU_POOLS]; static volatile u32 s_spu_wait_jc[SPU_POOLS];
++/* Who is waiting, for the sticky JOBLIST holders (jl_work, SPURS_JL_STICKY): bit c of s_spu_wchains[pool] = chain
++ * slot c has a thread waiting in that pool (s_spu_wcnt counts them), bit c of s_spu_wwalk[pool] = one of them is the
++ * chain's walker running a single JOB (not a JOBLIST thread; s_spu_wwcnt); s_spu_wunk = waiters of an unregistered
++ * chain. Written under s_spu_pool_lock, read without it by jc_spu_better_waiting (a stale read costs one job). */
++static volatile u32 s_spu_wchains[SPU_POOLS]; static u16 s_spu_wcnt[SPU_POOLS][MAX_JOBCHAINS];
++static volatile u32 s_spu_wwalk[SPU_POOLS]; static u16 s_spu_wwcnt[SPU_POOLS][MAX_JOBCHAINS];
++static volatile long s_spu_wunk[SPU_POOLS];
++static int s_spu_share_cnt[SPU_POOLS][8];   /* holders of a shared number (under s_spu_pool_lock) */
++static int jc_pool_for(u32 spurs_ea)
++{
++    static int global = -1;
++    if (global < 0) { const char* e = getenv("PS3_SPU_POOL_GLOBAL"); global = (e && *e && *e != '0') ? 1 : 0;
++                      if (global) printf("[cellSpurs] PS3_SPU_POOL_GLOBAL=1: one SPU-number pool for every instance\n"); }
++    u32 n = 0;
++    for (int i = 0; i < MAX_SPURS_INST; i++) if (s_inst[i].ea == spurs_ea) { n = s_inst[i].nspus; break; }
++    if (global || !spurs_ea) return 0;
++    POOL_LOCK();
++    int p = -1;
++    for (int i = 0; i < s_npools; i++) if (s_pool_ea[i] == spurs_ea) { p = i; break; }
++    if (p < 0 && s_npools < SPU_POOLS) { p = s_npools++; s_pool_ea[p] = spurs_ea; }
++    for (int i = 0; p < 0 && i < s_npools; i++) {   /* all taken: reuse the pool of a finalized instance */
++        int live = 0;
++        for (int j = 0; j < MAX_SPURS_INST; j++) if (s_inst[j].ea == s_pool_ea[i]) live = 1;
++        if (!live) { p = i; s_pool_ea[i] = spurs_ea; s_pool_n[i] = 0; s_spu_busy[i] = 0;
++                     memset(s_spu_share_cnt[i], 0, sizeof s_spu_share_cnt[i]); }
++    }
++    if (p < 0) p = 0;   /* more live instances than pools (MAX_SPURS_INST == SPU_POOLS: cannot happen) */
++    if (n) s_pool_n[p] = n;   /* re-read every time: an instance re-created at the same EA may have another nSpus */
++    POOL_UNLOCK();
++    return p;
++}
++static void jc_pool_recount(void)
++{
++    u8 d[SPU_POOLS][8] = {{0}};
++    for (int i = 0; i < MAX_JOBCHAINS; i++)
++        if (s_jobchains[i].jc_ea) { const int pl = s_jobchains[i].pool & (SPU_POOLS - 1);
++            for (int k = 0; k < 8; k++) if (s_jobchains[i].prio[k] && d[pl][k] < 255) d[pl][k]++; }
++    POOL_LOCK(); memcpy(s_pool_dem, d, sizeof d); POOL_UNLOCK();
++}
++static int jc_tiebreak_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3_SPU_TIEBREAK"); on = !(e && e[0] == '0'); }
++    return on;
++}
++static volatile long s_spu_pool_ver[SPU_POOLS]; /* per wait queue, bumped by every release: a waiter sleeps only if nothing changed */
++typedef char jc_wchains_fit_u32[MAX_JOBCHAINS <= 32 ? 1 : -1];   /* s_spu_wchains has one bit per chain slot */
++/* The wait queue (CV, waiter count, version) of a pool: its own, or slot 0 for all with PS3_SPU_POOL_CV=0. */
++static int jc_pool_wq(int pool)
++{
++    static int per = -1;
++    if (per < 0) { const char* e = getenv("PS3_SPU_POOL_CV"); per = !(e && e[0] == '0');
++                   if (!per) printf("[cellSpurs] PS3_SPU_POOL_CV=0: one SPU-number wait queue for every pool\n"); }
++    return per ? (pool & (SPU_POOLS - 1)) : 0;
++}
++/* 1 while this thread runs a JOBLIST (jl_work): its waits are list waits, not a walker's single JOB. */
++static _Thread_local int t_jl_in_list;
++/* A thread of chain slot `slot` (-1: unregistered chain) starts (d=+1) or stops (d=-1) waiting in `pool`; walker:
++ * it is not a JOBLIST thread. Under s_spu_pool_lock. */
++static void jc_spu_wait_note(int pool, int slot, int d, int walker)
++{
++    pool &= SPU_POOLS - 1;
++    if (slot < 0 || slot >= MAX_JOBCHAINS) { s_spu_wunk[pool] += d; return; }
++    const u16 c = (u16)(s_spu_wcnt[pool][slot] + d);
++    s_spu_wcnt[pool][slot] = c;
++    if (c) s_spu_wchains[pool] |= 1u << slot; else s_spu_wchains[pool] &= ~(1u << slot);
++    if (!walker) return;
++    const u16 w = (u16)(s_spu_wwcnt[pool][slot] + d);
++    s_spu_wwcnt[pool][slot] = w;
++    if (w) s_spu_wwalk[pool] |= 1u << slot; else s_spu_wwalk[pool] &= ~(1u << slot);
++}
++/* What the last jc_spu_acquire on this thread took, for jc_spu_yield_due: the chain's priority for that number
++ * (256 = unknown table) and its chain slot (-1 = unregistered). */
++static _Thread_local u32 t_spu_hold_pr;
++static _Thread_local int t_spu_hold_slot = -1;
++/* Set by jl_work when it gave a number back to a better waiter: the next jc_spu_acquire on this thread does not take
++ * that number again while such a waiter is still registered (it usually would: the releaser is first back at the
++ * lock, before the woken waiter). Cleared by that acquire. It defers only to a better or an equal-priority WALKER
++ * waiter even with SPURS_JL_STICKY_YIELD=2 (eqmax 1): two list threads of equal-priority chains that each yielded
++ * the number to the other would otherwise both skip it, asleep and registered, forever. Strictly better is
++ * acyclic and a walker is never polite, so some waiter always takes it. */
++static _Thread_local int t_spu_polite = -1;
++/* 1 if a thread of ANOTHER chain than `slot` is waiting in `pool` and may use number `spu` at a better (lower,
++ * non-zero) priority than h (the caller's priority for it, 256 = unknown table). Equal priority counts by
++ * SPURS_JL_STICKY_YIELD: 1 (default) only for a chain walker waiting to run a single JOB (a sticky hold must not
++ * make walkers fall further behind), 0 never, 2 always. A waiter of an unregistered chain (or with an unknown table)
++ * always counts. eqmax caps that level (the polite skip in jc_spu_acquire passes 1). Lock-free is fine: the masks
++ * are written under s_spu_pool_lock and the priority tables only at chain registration; a stale read delays a yield
++ * by one job or yields once for nothing. */
++static int jc_spu_better_waiting(int pool, int spu, u32 h, int slot, int eqmax)
++{
++    static int lv = -1;
++    if (lv < 0) { const char* e = getenv("SPURS_JL_STICKY_YIELD"); lv = (e && *e) ? atoi(e) : 1; }
++    pool &= SPU_POOLS - 1;
++    if (s_spu_wunk[pool] > 0) return 1;
++    u32 m = s_spu_wchains[pool];
++    if (slot >= 0 && slot < MAX_JOBCHAINS) m &= ~(1u << slot);   /* the caller's own chain: same priorities */
++    if (!m) return 0;
++    const int l = lv < eqmax ? lv : eqmax;
++    const u32 mw = l >= 2 ? 0xFFFFFFFFu : l == 1 ? s_spu_wwalk[pool] : 0u;   /* equal priority counts for these */
++    u32 n = s_pool_n[pool] ? s_pool_n[pool] : g_spurs_job_nspus ? g_spurs_job_nspus : 6; if (n > 8) n = 8;
++    for (int c = 0; m; c++, m >>= 1) {
++        if (!(m & 1)) continue;
++        const u8* p = s_jobchains[c].prio;
++        int known = 0;
++        for (u32 k = 0; k < n; k++) if (p[k]) known = 1;
++        const u32 pc = known ? p[spu & 7] : 1u;   /* an unknown table may take any number (jc_spu_acquire) */
++        if (pc && (pc < h || (pc == h && ((mw >> c) & 1)))) return 1;
++    }
++    return 0;
++}
 +extern void spurs_job_set_share(int n);
 +/* Returns the number taken (|0x100 when shared), or -1 when SPURS_JOB_SPU_NUM forced one. */
 +/* SPURS_JOB_SPU_NUM=<n>: every job runs as SPU n (serial). Read once: a getenv per job was the top
@@ -373,43 +504,52 @@
 +    const int M = jc_share_m();
 +    if (M < 2) share = 0;
 +    const u32 jc = s_cur_jc;            /* this thread's chain (set before every job) */
-+    u32 n = g_spurs_job_nspus ? g_spurs_job_nspus : 6; if (n > 8) n = 8;
++    int pool = 0, slot = -1;
++    for (int i = 0; i < MAX_JOBCHAINS; i++) if (s_jobchains[i].jc_ea == jc) { pool = s_jobchains[i].pool; slot = i; break; }
++    const int wq = jc_pool_wq(pool);
++    u32 n = s_pool_n[pool] ? s_pool_n[pool] : g_spurs_job_nspus ? g_spurs_job_nspus : 6; if (n > 8) n = 8;
 +    u8 pr[8] = {0}; int known = 0;
 +    for (int i = 0; i < MAX_JOBCHAINS; i++)
 +        if (s_jobchains[i].jc_ea == jc) { for (int k = 0; k < 8; k++) { pr[k] = s_jobchains[i].prio[k]; if (pr[k] && k < (int)n) known = 1; } break; }
++    long* const busy_p = (long*)&s_spu_busy[pool]; int* const shc = s_spu_share_cnt[pool];
++    const u8* const dem = s_pool_dem[pool]; const int tb = known && jc_tiebreak_on();
++    const int polite = t_spu_polite; t_spu_polite = -1;
 +    for (int spins = 0;; spins++) {
 +        POOL_LOCK();
 +        int best = -1;
-+        const long busy = s_spu_busy;
-+        const long ver = s_spu_pool_ver;
++        const long busy = *busy_p;
++        const long ver = s_spu_pool_ver[wq];
 +        for (u32 k = 0; k < n; k++) {
 +            if (known && !pr[k]) continue;
 +            if (busy & (1L << k)) continue;                       /* held exclusively */
-+            if (!share ? s_spu_share_cnt[k] != 0 : s_spu_share_cnt[k] >= M) continue;
++            if (!share ? shc[k] != 0 : shc[k] >= M) continue;
++            if ((int)k == polite && jc_spu_better_waiting(pool, (int)k, known ? pr[k] : 256u, slot, 1)) continue;
 +            if (best < 0 || (known && pr[k] < pr[best]) ||
-+                (share && (!known || pr[k] == pr[best]) && s_spu_share_cnt[k] < s_spu_share_cnt[best])) best = (int)k;
++                (share && (!known || pr[k] == pr[best]) && shc[k] < shc[best]) ||
++                (!share && tb && pr[k] == pr[best] && dem[k] < dem[best])) best = (int)k;
 +        }
 +        if (best >= 0) {
-+            if (share) s_spu_share_cnt[best]++; else s_spu_busy = busy | (1L << best);
++            if (share) shc[best]++; else *busy_p = busy | (1L << best);
 +            { static long long st_sh, st_ex, st_two, st_wait; static int st_t;   /* SPURS_RSX_SHARE stats */
-+              if (M > 1) { if (share) { st_sh++; if (s_spu_share_cnt[best] > 1) st_two++; } else st_ex++; if (spins) st_wait++;
++              if (M > 1) { if (share) { st_sh++; if (shc[best] > 1) st_two++; } else st_ex++; if (spins) st_wait++;
 +                           if (++st_t % 100000 == 0) printf("[rsx-share] acquires: shared=%lld (2+ holders %lld) exclusive=%lld waited=%lld\n",
 +                                                            st_sh, st_two, st_ex, st_wait); } }
++            if (spins) { s_spu_waiters[wq]--; jc_spu_wait_note(pool, slot, -1, !t_jl_in_list); }
 +            POOL_UNLOCK();
-+            if (spins) _InterlockedDecrement(&s_spu_waiters);
++            t_spu_hold_pr = known ? pr[best] : 256u; t_spu_hold_slot = slot;
 +            spurs_job_set_spu_num((uint32_t)best);
 +            spurs_job_set_share(share ? best : -1);
 +            { static int _n = 0; if (PS3_LOG_FIRST(_n, 24))
 +                printf("[cellSpurs] job on chain 0x%08X runs as SPU %d%s\n", jc, best, share ? " (shared)" : ""); }
-+            return share ? (best | 0x100) : best;
++            return (share ? (best | 0x100) : best) | (pool << 9);
 +        }
 +        if (spins == 20000) printf("[cellSpurs] chain 0x%08X: waiting for a free eligible SPU (busy=0x%lX)\n", jc, busy);
-+        if (spins == 0) _InterlockedIncrement(&s_spu_waiters);
-+        s_spu_wait_jc = jc;
++        if (spins == 0) { s_spu_waiters[wq]++; jc_spu_wait_note(pool, slot, +1, !t_jl_in_list); }   /* under the lock */
++        s_spu_wait_jc[pool & (SPU_POOLS - 1)] = jc;
 +#ifdef _WIN32
 +        /* Woken by jc_spu_release (was Sleep(1): with jobs of a JOBLIST running in parallel the
 +         * numbers are contended all the time, and a 1 ms nap per miss cost more than the jobs). */
-+        if (s_spu_pool_ver == ver) SleepConditionVariableSRW(&s_spu_pool_cv, &s_spu_pool_lock, 2, 0);
++        if (s_spu_pool_ver[wq] == ver) SleepConditionVariableSRW(&s_spu_pool_cv[wq], &s_spu_pool_lock, 2, 0);
 +        ReleaseSRWLockExclusive(&s_spu_pool_lock);
 +#else
 +        POOL_UNLOCK();
@@ -421,15 +561,23 @@
 +{
 +    if (v < 0) return;
 +    spurs_job_set_share(-1);   /* drops the allocator-line lock if the job never reached PUTLLUC */
-+    const int spu = v & 0xFF;
++    const int spu = v & 0xFF, pool = (v >> 9) & (SPU_POOLS - 1), wq = jc_pool_wq(pool);
 +    POOL_LOCK();
-+    if (v & 0x100) s_spu_share_cnt[spu]--; else s_spu_busy &= ~(1L << spu);
-+    s_spu_pool_ver++;
++    if (v & 0x100) s_spu_share_cnt[pool][spu]--; else s_spu_busy[pool] &= ~(1L << spu);
++    s_spu_pool_ver[wq]++;
 +    POOL_UNLOCK();
 +#ifdef _WIN32
-+    WakeAllConditionVariable(&s_spu_pool_cv);
++    /* nobody asleep in this pool's queue: skip the wake (NOTES 56) */
++    if (s_spu_waiters[wq] > 0) WakeAllConditionVariable(&s_spu_pool_cv[wq]);
 +#endif
 +}
++/* Sticky JOBLIST holds (jl_work): the holder of v gives it back after this job (jc_spu_better_waiting). */
++#ifdef _WIN32
++static int jc_spu_yield_due(int v)
++{
++    return v >= 0 && jc_spu_better_waiting((v >> 9) & (SPU_POOLS - 1), v & 0xFF, t_spu_hold_pr, t_spu_hold_slot, 2);
++}
++#endif
 +
 +/* Jobs running right now, one slot per host thread (the watchdog's stall dump prints them with how long each has
 + * run). A job stuck in a local-store loop does no DMA or channel I/O, so nothing else names it: Spider-Man's
@@ -438,7 +586,7 @@
 +#define JC_RUN_SLOTS 64
 +static struct { volatile u32 tid, job_ea, ea_bin, size_bin; volatile unsigned long long t0; } s_jc_run[JC_RUN_SLOTS];
 +static int jc_run_enter(u32 job_ea, u32 ea_bin, u32 size_bin)
-+{
+ {
 +#ifdef _WIN32
 +    const u32 tid = (u32)GetCurrentThreadId();
 +    int k = -1;   /* walker threads come and go (one per chain run), so a slot is held only during the job */
@@ -487,29 +635,51 @@
 +                    k, i, cur, t_jl_desc, s_cur_jc);
 +    }
 +}
-+static void jc_run_one_job_pre(u32 job_ea, int idx, u32 size_desc, int pre_spu);
-+static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc) { jc_run_one_job_pre(job_ea, idx, size_desc, JC_SPU_NOT_TAKEN); }
-+static void jc_run_one_job_pre(u32 job_ea, int idx, u32 size_desc, int pre_spu)
- {
++/* pre_spu: a number the caller already took (JC_SPU_NOT_TAKEN: take one here). keep_pre: the caller owns pre_spu
++ * and releases it itself (a sticky JOBLIST hold, jl_work); otherwise it is released when the job ends. */
++static void jc_run_one_job_pre(u32 job_ea, int idx, u32 size_desc, int pre_spu, int keep_pre);
++static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc) { jc_run_one_job_pre(job_ea, idx, size_desc, JC_SPU_NOT_TAKEN, 0); }
++static void jc_run_one_job_pre(u32 job_ea, int idx, u32 size_desc, int pre_spu, int keep_pre)
++{
++    const int keep = keep_pre && pre_spu != JC_SPU_NOT_TAKEN;
      u64 ea_bin_raw = vm_read64(job_ea + JH_EA_BINARY);
      u32 ea_bin     = (u32)(ea_bin_raw & ~7ull);          /* low 3 bits = flags */
-@@ -2539,6 +2782,7 @@
+     u32 size_bin   = ((vm_read32(job_ea + JH_SIZE_BINARY) >> 16) & 0xFFFFu) << 4;
+     u8  job_type   = *(vm_base + job_ea + JH_JOB_TYPE);
+ 
+-    { static int _n = 0;
++    { static int _n = 0;   /* counted only while logging: a shared counter bumped by every job was a cache-line ping-pong */
+       if (_n < 8) {
+           printf("[cellSpurs]   job[%d] @0x%08X eaBinary=0x%08X size=%u type=0x%02X hdr:",
+                  idx, job_ea, ea_bin, size_bin, job_type);
+@@ -2531,14 +2924,15 @@
+               printf(" %08X", vm_read32(job_ea + o));
+           }
+           printf("\n");
+-      }
+-      _n++; }
++          _n++;
++      } }
+ 
+     if (!ea_bin || !size_bin || ea_bin >= 0x10000000u) {
+         static int _b = 0;
          if (PS3_LOG_FIRST(_b, 4))
              printf("[cellSpurs]   job[%d]: implausible binary (ea=0x%08X size=%u) -- skipped\n",
                     idx, ea_bin, size_bin);
-+        if (pre_spu != JC_SPU_NOT_TAKEN) jc_spu_release(pre_spu);
++        if (pre_spu != JC_SPU_NOT_TAKEN && !keep) jc_spu_release(pre_spu);
          return;
      }
      /* A jobchain job is NOT a SPURS task: Sony's jm2 stages the whole working
-@@ -2548,8 +2792,278 @@
+@@ -2548,8 +2942,347 @@
       * DMA traffic at all. spu_workload_dispatch_job reproduces jm2's staging.
       * Synchronous by design: a job runs to completion, and the chain's own
       * NEXT/CALL/RET commands are what order them. */
 +    int share = 0;
-+    if (jc_share_m() > 1) {
-+        extern uint64_t spu_workload_job_fingerprint(const uint8_t*, uint32_t);
-+        share = job_share_family(spu_workload_job_fingerprint(vm_base + ea_bin, size_bin));
-+    }
++    extern uint64_t spu_workload_job_fingerprint(const uint8_t*, uint32_t);
++    extern int spu_workload_prehash_on(void);
++    if (jc_share_m() > 1) share = job_share_family(spu_workload_job_fingerprint(vm_base + ea_bin, size_bin));
++    else if (pre_spu == JC_SPU_NOT_TAKEN && spu_workload_prehash_on())
++        (void)spu_workload_job_fingerprint(vm_base + ea_bin, size_bin);   /* hash before the hold (NOTES 56) */
 +    const int spu = pre_spu != JC_SPU_NOT_TAKEN ? pre_spu : jc_spu_acquire(share);
 +    jl_note_start();
 +    const int ak = s_ak_on > 0 && s_cur_jc == s_ak_jc;
@@ -518,7 +688,7 @@
      spu_workload_dispatch_job(vm_base + ea_bin, size_bin, job_ea, size_desc);
 +    if (ak) spurs_ak_trace('j', job_ea, 0, 0);
 +    jc_run_leave(run_slot);
-+    jc_spu_release(spu);
++    if (!keep) jc_spu_release(spu);
 +}
 +
 +/* ---------------------------------------------------------------------------
@@ -559,9 +729,9 @@
 +            fprintf(stderr, "    jl helper %d (host tid %u): phase %ld job %ld task %p", h, s_jl_hs[h].host_tid,
 +                    s_jl_hs[h].phase, s_jl_hs[h].job, (void*)s_jl_hs[h].task);   /* pointer only: it may be a dead stack frame */
 +            if (s_jl_hs[h].phase == 2 && s_jl_hs[h].ea_bin && s_jl_hs[h].ea_bin < 0x10000000u && s_jl_hs[h].size_bin) {
-+                extern uint64_t spu_workload_job_fingerprint(const uint8_t*, uint32_t);
++                extern uint64_t spu_workload_job_fingerprint_peek(const uint8_t*, uint32_t);
 +                fprintf(stderr, " desc=0x%08X bin=0x%08X size=%u job_%016llX", s_jl_hs[h].desc, s_jl_hs[h].ea_bin,
-+                        s_jl_hs[h].size_bin, (unsigned long long)spu_workload_job_fingerprint(vm_base + s_jl_hs[h].ea_bin,
++                        s_jl_hs[h].size_bin, (unsigned long long)spu_workload_job_fingerprint_peek(vm_base + s_jl_hs[h].ea_bin,
 +                                                                                               s_jl_hs[h].size_bin));
 +            }
 +            fprintf(stderr, "\n");
@@ -585,7 +755,37 @@
 +}
 +#define JL_DESC(t, i) ((t)->eas ? (t)->eas[(i)] : (t)->base + (u32)(i) * (t)->sz)
 +static void jc_signal_done(u32 jc_ea, int job_index);
++/* SPURS_JL_STICKY=<K> (default 4; 0 or 1 = the old behaviour, the number is given back after every job): how many
++ * consecutive jobs of one JOBLIST a thread may run on one SPU number (jl_work). SPURS_JL_STICKY_STATS=1 prints how
++ * the holds ended. */
++static int jl_sticky_k(void)
++{
++    static int k = 0;
++    if (!k) { const char* e = getenv("SPURS_JL_STICKY"); int v = e ? atoi(e) : 4; if (v < 1) v = 1;
++              printf("[cellSpurs] JOBLIST: up to %d jobs per SPU-number hold (SPURS_JL_STICKY)\n", v); k = v; }
++    return k;
++}
++static void jl_sticky_stat(int why)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("SPURS_JL_STICKY_STATS"); on = e && *e && *e != '0'; }
++    if (!on) return;
++    static volatile long c[4];   /* 0 kept, 1 K jobs, 2 list end, 3 yielded to a better waiter */
++    _InterlockedIncrement(&c[why & 3]);
++    const long e = c[1] + c[2] + c[3];
++    if (why && (e % 100000 == 0 || (e >= 1024 && (e & (e - 1)) == 0)))
++        fprintf(stderr, "[jl-sticky] holds ended: K jobs %ld, list end %ld, yielded %ld; jobs run without a hand-off %ld\n",
++                c[1], c[2], c[3], c[0]);
++}
++static void jl_work_list(jl_task* t);
 +static void jl_work(jl_task* t)
++{
++    const int was = t_jl_in_list;   /* waits in here are list waits (jc_spu_wait_note) */
++    t_jl_in_list = 1;
++    jl_work_list(t);
++    t_jl_in_list = was;
++}
++static void jl_work_list(jl_task* t)
 +{
 +    { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = t->jc_ea; }
 +    s_cur_jc = t->jc_ea;
@@ -599,8 +799,32 @@
 +     * the next index, take the number its job needs, then claim exactly that index; if another thread claimed it
 +     * meanwhile, give the number back and look again. Same start order as af. */
 +    const int afs = acq_first && jc_share_m() >= 2;
++    extern int spu_workload_prehash_on(void);
++    const int ph = af && spu_workload_prehash_on();
++    /* Sticky numbers (af only, SPURS_JL_STICKY): after a job the thread keeps its number and claims the next index of
++     * this list directly (still t->next, so start order is unchanged), instead of releasing, waking every waiter and
++     * usually retaking the same number (the pool is not fair). The hold ends at list end, after K jobs, or when a
++     * thread of another chain waits for that number at a better priority, or at an equal one if it is that chain's
++     * walker (jc_spu_better_waiting, SPURS_JL_STICKY_YIELD); then the next acquire leaves that number to the waiter
++     * (t_spu_polite). The number is given back before the job's completion is signalled, as before. Between jobs a holder waits for nothing: it only claims an index
++     * of its OWN list, so a hold adds no wait-for edge (docs/NOTES.md 34). The completion (jc_signal_done, t->done)
++     * stays per job and comes before the next claim, so the walker's list-end wake is not delayed. */
++    const int sk = af ? jl_sticky_k() : 1;
++    int held = JC_SPU_NOT_TAKEN, run = 0;
 +    for (;;) {
-+        int pre = af ? jc_spu_acquire(0) : JC_SPU_NOT_TAKEN;
++        if (ph && held == JC_SPU_NOT_TAKEN) {   /* hash the next entry's binary before taking a number (NOTES 56); lists are mostly one binary */
++            const long pi = t->next;
++            if (pi < (long)t->n) {
++                const u32 d = JL_DESC(t, pi);
++                const u32 eb = (u32)(vm_read64(d + JH_EA_BINARY) & ~7ull);
++                const u32 sb = ((vm_read32(d + JH_SIZE_BINARY) >> 16) & 0xFFFFu) << 4;
++                extern uint64_t spu_workload_job_fingerprint(const uint8_t*, uint32_t);
++                if (eb && sb && eb < 0x10000000u) (void)spu_workload_job_fingerprint(vm_base + eb, sb);
++            }
++        }
++        int pre;
++        if (held != JC_SPU_NOT_TAKEN) { pre = held; held = JC_SPU_NOT_TAKEN; }   /* continue the hold */
++        else { pre = af ? jc_spu_acquire(0) : JC_SPU_NOT_TAKEN; run = 0; }
 +        long i;
 +        if (afs) {
 +            i = t->next;
@@ -618,7 +842,7 @@
 +        } else {
 +            i = _InterlockedIncrement(&t->next) - 1;
 +        }
-+        if (i >= (long)t->n) { if (af) jc_spu_release(pre); break; }
++        if (i >= (long)t->n) { if (af) jc_spu_release(pre); if (run && sk > 1) jl_sticky_stat(2); break; }
 +        if (t_jl_helper_id) {
 +            const u32 d = JL_DESC(t, i);   /* stall dump: which job is running */
 +            s_jl_hs[t_jl_helper_id].desc = d;
@@ -627,7 +851,14 @@
 +            s_jl_hs[t_jl_helper_id].job = i; s_jl_hs[t_jl_helper_id].phase = 2;
 +        }
 +        t_jl_max = &t->max_started; t_jl_idx = i; t_jl_desc = JL_DESC(t, i);
-+        jc_run_one_job_pre(JL_DESC(t, i), t->idx0 + (int)i, t->sz, pre);
++        const int own = sk > 1 && pre >= 0;   /* this loop, not jc_run_one_job_pre, gives the number back */
++        jc_run_one_job_pre(JL_DESC(t, i), t->idx0 + (int)i, t->sz, pre, own);
++        if (own) {
++            const int why = ++run >= sk ? 1 : t->next >= (long)t->n ? 2 : jc_spu_yield_due(pre) ? 3 : 0;
++            if (why) jc_spu_release(pre); else held = pre;
++            if (why == 3) t_spu_polite = pre & 0xFF;   /* let the better waiter have it */
++            jl_sticky_stat(why);
++        }
 +        t_jl_max = NULL;
 +        if (t_jl_helper_id) s_jl_hs[t_jl_helper_id].phase = 3;
 +        jc_signal_done(t->jc_ea, t->idx0 + (int)i);
@@ -666,7 +897,7 @@
 +        WakeAllConditionVariable(&s_jl_done_cv);
 +    }
 +    return 0;
- }
++}
 +static int jl_par_for_chain(u32 jc_ea)
 +{
 +    static int knob = -2;
@@ -675,9 +906,10 @@
 +    if (knob == 1) return 1;
 +    if (jc_forced_spu_num() >= 0) return 1;   /* one forced number: serial */
 +    int elig = 0;
-+    u32 n = g_spurs_job_nspus ? g_spurs_job_nspus : 6; if (n > 8) n = 8;
 +    for (int i = 0; i < MAX_JOBCHAINS; i++)
-+        if (s_jobchains[i].jc_ea == jc_ea) { for (u32 k = 0; k < n; k++) if (s_jobchains[i].prio[k]) elig++; break; }
++        if (s_jobchains[i].jc_ea == jc_ea) { const int pl = s_jobchains[i].pool;
++            u32 n = s_pool_n[pl] ? s_pool_n[pl] : g_spurs_job_nspus ? g_spurs_job_nspus : 6; if (n > 8) n = 8;
++            for (u32 k = 0; k < n; k++) if (s_jobchains[i].prio[k]) elig++; break; }
 +    if (!elig) elig = 1;   /* unknown table: keep the old serial walk */
 +    elig *= jc_share_m();   /* SPURS_RSX_SHARE: sharers widen the list (the pool still caps each number) */
 +    return knob > 1 && knob < elig ? knob : elig;
@@ -745,10 +977,16 @@
 +static void spurs_debug_dump_chains(void);
 +void spurs_debug_dump(void)
 +{
-+    fprintf(stderr, "[WATCHDOG] spurs: spu busy=0x%lX share=%d%d%d%d%d%d%d%d waiters=%ld (last chain 0x%08X) jl helpers=%ld lists=%d\n",
-+            s_spu_busy, s_spu_share_cnt[0], s_spu_share_cnt[1], s_spu_share_cnt[2], s_spu_share_cnt[3],
-+            s_spu_share_cnt[4], s_spu_share_cnt[5], s_spu_share_cnt[6], s_spu_share_cnt[7],
-+            s_spu_waiters, s_spu_wait_jc, s_jl_nthreads, s_jl_qn);
++    fprintf(stderr, "[WATCHDOG] spurs: %d SPU pool(s), jl helpers=%ld lists=%d\n", s_npools, s_jl_nthreads, s_jl_qn);
++    for (int p = 0; p < SPU_POOLS; p++) {   /* every pool: busy numbers, sharers, who waits (queue p's count) */
++        if (p >= s_npools && p > 0 && !s_spu_busy[p] && !s_spu_waiters[p]) continue;
++        fprintf(stderr, "[WATCHDOG]   SPU pool %d (spurs 0x%08X, %u SPUs): busy=0x%lX share=%d%d%d%d%d%d%d%d waiters=%ld "
++                "(last chain 0x%08X) waiting chain slots=0x%08X (walkers 0x%08X) unregistered=%ld\n",
++                p, s_pool_ea[p], s_pool_n[p], (unsigned long)s_spu_busy[p], s_spu_share_cnt[p][0], s_spu_share_cnt[p][1],
++                s_spu_share_cnt[p][2], s_spu_share_cnt[p][3], s_spu_share_cnt[p][4], s_spu_share_cnt[p][5],
++                s_spu_share_cnt[p][6], s_spu_share_cnt[p][7], s_spu_waiters[p], s_spu_wait_jc[p], s_spu_wchains[p],
++                s_spu_wwalk[p], s_spu_wunk[p]);
++    }
 +    jl_dump_helpers();
 +    {   /* every job-chain job running now, with how long it has run (jc_run_enter) */
 +        extern uint64_t spu_workload_job_fingerprint(const uint8_t*, uint32_t);
@@ -757,7 +995,7 @@
 +            const unsigned long long t0 = s_jc_run[i].t0;
 +            if (!t0 || !s_jc_run[i].tid) continue;
 +            const u32 eb = s_jc_run[i].ea_bin, sb = s_jc_run[i].size_bin;
-+            const uint64_t fp = (eb && sb && eb + sb <= 0x10000000u) ? spu_workload_job_fingerprint(vm_base + eb, sb) : 0;
++            const uint64_t fp = (eb && sb && eb + sb <= 0x10000000u) ? spu_workload_job_fingerprint_peek(vm_base + eb, sb) : 0;
 +            fprintf(stderr, "[WATCHDOG]   job running %llu ms: host tid %u desc=0x%08X bin=0x%08X size=%u job_%016llX\n",
 +                    now - t0, s_jc_run[i].tid, s_jc_run[i].job_ea, eb, sb, (unsigned long long)fp);
 +        }
@@ -768,7 +1006,7 @@
 +        if (t) fprintf(stderr, "[WATCHDOG]   list %d: chain 0x%08X n=%u next=%ld done=%ld active=%ld helpers_left=%ld\n",
 +                       q, t->jc_ea, t->n, t->next, t->done, t->active, t->helpers_left);
 +    }
-+}
+ }
 +#else
 +static int jl_run_parallel(u32 jc_ea, u32 base, u32 sz, u32 n, int idx0)
 +{ (void)jc_ea; (void)base; (void)sz; (void)n; (void)idx0; return 0; }
@@ -780,7 +1018,7 @@
  
  /* Walk one chain's command stream. Bounded: a malformed or self-looping stream
   * must not spin a host thread forever. */
-@@ -2582,7 +3096,32 @@
+@@ -2582,7 +3315,32 @@
      u32 pending;     /* notifications received, not yet consumed        */
      u32 auto_reset;
      int active;
@@ -813,7 +1051,7 @@
  
  static int jg_find(u32 ea)
  {
-@@ -2591,6 +3130,157 @@
+@@ -2591,6 +3349,157 @@
      return -1;
  }
  
@@ -971,7 +1209,7 @@
  /* cellSpursJobGuardInitialize(CellSpursJobChain* jobChain,
   *                             CellSpursJobGuard* jobGuard,
   *                             u32 notifyCount, u8 requestSpuCount, u8 autoReset)
-@@ -2600,14 +3290,16 @@
+@@ -2600,14 +3509,16 @@
  s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
                                  u32 request_spu_count, u32 auto_reset)
  {
@@ -990,7 +1228,7 @@
  
      s_jobguards[i].ea         = ea;
      s_jobguards[i].count      = notify_count;
-@@ -2615,11 +3307,16 @@
+@@ -2615,11 +3526,16 @@
      s_jobguards[i].pending    = 0;
      s_jobguards[i].auto_reset = auto_reset;
      s_jobguards[i].active     = 1;
@@ -1007,7 +1245,7 @@
  
      printf("[cellSpurs] JobGuardInitialize(guard=0x%08X chain=0x%08X notify=%u "
             "autoReset=%u)\n", ea, (u32)jc_ea, notify_count, auto_reset);
-@@ -2630,11 +3327,17 @@
+@@ -2630,11 +3546,17 @@
  s32 cellSpursJobGuardNotify(u64 guard_ea)
  {
      u32 ea = (u32)guard_ea;
@@ -1025,7 +1263,7 @@
      /* Count notifications as CREDITS rather than decrementing to a floor of
       * zero. The guard used to reload its count at the moment the walker
       * OBSERVED zero, which threw away any notify that arrived while the job
-@@ -2645,8 +3348,31 @@
+@@ -2645,8 +3567,31 @@
                      ? 0u : s_jobguards[i].reset - s_jobguards[i].pending;
        s_jobguards[i].count = remaining;
        vm_write32(ea, remaining); }
@@ -1059,7 +1297,7 @@
            printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
                   ea, s_jobguards[i].count); }
      return CELL_OK;
-@@ -2656,10 +3382,13 @@
+@@ -2656,10 +3601,13 @@
  s32 cellSpursJobGuardReset(u64 guard_ea)
  {
      u32 ea = (u32)guard_ea;
@@ -1074,7 +1312,7 @@
      return CELL_OK;
  }
  
-@@ -2667,28 +3396,562 @@
+@@ -2667,28 +3615,562 @@
   * chain then gives up this pass rather than spinning the walker thread
   * forever). An unknown guard opens immediately -- a chain guarded by something
   * we never saw initialised must not deadlock the walker. */
@@ -1642,7 +1880,7 @@
  }
  
  /* Tell the application a lap of chain work is done.
-@@ -2787,10 +4050,13 @@
+@@ -2787,10 +4269,13 @@
      }
  }
  
@@ -1656,7 +1894,7 @@
      /* Bound IDLE steps, not total steps. A SPURS job chain is frequently a
       * SERVICE LOOP -- guard, job, sync, next, repeat -- and is meant to run for
       * the lifetime of the subsystem. A flat cap on total commands therefore
-@@ -2799,14 +4065,71 @@
+@@ -2799,14 +4284,71 @@
       * a malformed chain is spinning through commands WITHOUT running a job, so
       * count that instead and reset it whenever real work happens. */
      int idle = 0;
@@ -1729,7 +1967,7 @@
              int idx = jobs++;
              jc_run_one_job((u32)(cmd & ~7ull), idx, size_desc);
              idle = 0;                    /* real work: the chain is healthy */
-@@ -2839,7 +4162,17 @@
+@@ -2839,7 +4381,17 @@
          }
          if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
              u32 g_ea = (u32)(cmd & ~127ull);
@@ -1748,7 +1986,7 @@
              pc += 8; continue;
          }
          if (op == 6) {                                    /* JOBLIST */
-@@ -2856,9 +4189,12 @@
+@@ -2856,9 +4408,12 @@
                if (PS3_LOG_FIRST(_n, 8))
                    printf("[cellSpurs] chain 0x%08X: JOBLIST @0x%08X n=%u size=%u base=0x%08X\n",
                           jc_ea, jl, n, sz, base); }
@@ -1763,7 +2001,7 @@
                      int idx = jobs++;
                      jc_run_one_job(base + i * sz, idx, sz);
                      jc_signal_done(jc_ea, idx);
-@@ -2876,6 +4212,48 @@
+@@ -2876,6 +4431,48 @@
             jc_ea, jobs);
  }
  
@@ -1812,7 +2050,7 @@
  static DWORD WINAPI jc_thread(LPVOID p)
  {
      int slot = (int)(intptr_t)p;
-@@ -2887,12 +4265,7 @@
+@@ -2887,12 +4484,7 @@
       * Confirms timing-vs-never before committing to the async rewrite. */
      { const char* d = getenv("SPURS_JC_DELAY");
        if (d && *d) Sleep((unsigned)atoi(d)); }
@@ -1826,7 +2064,7 @@
      return 0;
  }
  
-@@ -2914,21 +4287,40 @@
+@@ -2914,21 +4506,40 @@
      static int s_off = -1;
      if (s_off < 0) s_off = getenv("PS3_NO_JOBCHAIN") ? 1 : 0;
  
@@ -1869,7 +2107,7 @@
          return CELL_OK;
      }
      printf("[cellSpurs] %s(jc=0x%08X) -- UNKNOWN chain (no Create seen)\n", who, (u32)jc_ea);
-@@ -2940,6 +4332,87 @@
+@@ -2940,6 +4551,87 @@
      return jc_start(jc_ea, "RunJobChain");
  }
  
@@ -15867,7 +16105,7 @@
  #endif
  
  static float rsx_compact_be_f32(const u8* p)
-@@ -323,6 +328,19 @@
+@@ -323,6 +328,95 @@
      return 1;
  }
  
@@ -15884,10 +16122,86 @@
 +    v[3] = 1.0f;
 +}
 +
++/* Render plan 60.2 item B5: CMP32 and UNORM8 by lookup table instead of a division per field (the
++ * CMP32 divps was ~6.8% of the render thread, divider-bound). Every entry is computed once, at first
++ * use, by exactly the expression of the division paths -- (float)x / 1023.0f for the 11-bit
++ * sign-extended x and y, (float)z / 511.0f for the 10-bit z (rsx_compact_cmp32 above), b / 255.0f for
++ * a byte -- and IEEE single division is correctly rounded in scalar and SSE alike (no fast-math,
++ * -ffp-contract=off), so a lookup returns the bits the division returns. No field gives NaN or -0
++ * (0 / k = +0; -1024 / 1023 and -512 / 511 are not clamped, as before). A multiply by the reciprocal
++ * is NOT exact (48 of 2048, 96 of 1024 and 126 of 256 values differ), hence the tables. Indexed by the
++ * raw field: x = word & 0x7FF, y = (word >> 11) & 0x7FF, z = word >> 22 of the byte-swapped word.
++ * The fill runs once under a compare-and-swap (state 0 unread, 1 filling, 2 on, 3 off); a thread that
++ * finds it filling waits (a few microseconds). Used by the scalar loops, the NOTES 35 SSE UNORM8 loop
++ * and the LD_SSE_FETCH2 / LD_FETCH_RANGE2 loops (pseudo types RSX_F2_CMP32_LUT / RSX_F2_UNORM8_LUT);
++ * the NEON loops and rsx_vertex_decode_element (the one-vertex path) keep their divisions.
++ * Knobs (read once, at first use; without GNU atomics the tables stay off):
++ *  - LD_CMP32_LUT=0 = the CMP32 divisions (and no UNORM8 table either). Default on: the CMP32 kernel
++ *    went 1.19 -> 0.55 ns/element natively (Zen 3), rsx_f2_attr 1.28x, rsx_f2_linear 1.77x.
++ *  - LD_UNORM8_LUT=1 = UNORM8 by its table too. Default off: one divps converts all 4 lanes, and four
++ *    lookups measured slower in the SSE loops (LD_SSE_FETCH2 UNORM8 n=4 0.89 -> 1.66 ns/vertex).
++ * tests/test_vertex_fetch_sse2.c: every entry against the formula, random records through every
++ * path with the tables and without, a concurrent first use, and a micro-benchmark (lut_bench). */
++static float rsx_lut_s11[2048], rsx_lut_s10[1024], rsx_lut_u8[256];
++static int rsx_vlut_state;     /* file scope so tests/test_vertex_fetch_sse2.c can switch it */
++static int rsx_vlut_u8_on;     /* LD_UNORM8_LUT=1, written before the state's release store */
++#if defined(__GNUC__) || defined(__clang__)
++__attribute__((noinline)) static int rsx_vlut_init(void)
++{
++    int expect = 0;
++    if (__atomic_compare_exchange_n(&rsx_vlut_state, &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        const char* e = getenv("LD_CMP32_LUT");
++        const int on = !(e && strcmp(e, "0") == 0);
++        const char* e8 = getenv("LD_UNORM8_LUT");
++        rsx_vlut_u8_on = on && e8 && *e8 && strcmp(e8, "0") != 0;
++        if (on) {
++            for (u32 raw = 0; raw < 2048u; raw++) {
++                const s32 x = (s32)(raw << 21) >> 21;   /* rsx_compact_cmp32's x (and y) */
++                rsx_lut_s11[raw] = (float)x / 1023.0f;
++            }
++            for (u32 raw = 0; raw < 1024u; raw++) {
++                const s32 z = (s32)(raw << 22) >> 22;   /* rsx_compact_cmp32's z */
++                rsx_lut_s10[raw] = (float)z / 511.0f;
++            }
++            for (u32 b = 0; b < 256u; b++) {
++                const u8 byte = (u8)b;                  /* the loops' src[c] / 255.0f */
++                rsx_lut_u8[b] = byte / 255.0f;
++            }
++        }
++        __atomic_store_n(&rsx_vlut_state, on ? 2 : 3, __ATOMIC_RELEASE);
++        return on;
++    }
++    while (expect == 1)
++        expect = __atomic_load_n(&rsx_vlut_state, __ATOMIC_ACQUIRE);
++    return expect == 2;
++}
++/* 1 when the tables are filled and LD_CMP32_LUT is not 0: one load once the state is known. */
++static inline int rsx_vlut_on(void)
++{
++    const int s = __atomic_load_n(&rsx_vlut_state, __ATOMIC_ACQUIRE);
++    return s >= 2 ? s == 2 : rsx_vlut_init();
++}
++/* 1 when UNORM8 goes through rsx_lut_u8 as well (LD_UNORM8_LUT=1, LD_CMP32_LUT not 0). */
++static inline int rsx_vlut_u8(void) { return rsx_vlut_on() && rsx_vlut_u8_on; }
++#else
++static inline int rsx_vlut_on(void) { return 0; }
++static inline int rsx_vlut_u8(void) { return 0; }
++#endif
++
++/* rsx_compact_cmp32 by the tables (rsx_vlut_on() must be 1): the same bits. */
++static inline void rsx_compact_cmp32_lut(const u8* src, float* v)
++{
++    const u32 word = ((u32)src[0] << 24) | ((u32)src[1] << 16) | ((u32)src[2] << 8) | (u32)src[3];
++    v[0] = rsx_lut_s11[word & 0x7FFu];
++    v[1] = rsx_lut_s11[(word >> 11) & 0x7FFu];
++    v[2] = rsx_lut_s10[word >> 22];
++    v[3] = 1.0f;
++}
++
  /* The stable-range loop for one attribute and one vertex type: `decode`
   * reads `src` into `v` (pre-set to 0,0,0,1) for components c < n. Elements
   * outside the stable range take the one-vertex path. */
-@@ -342,7 +360,7 @@
+@@ -342,7 +436,7 @@
          for (u32 c = 0; c < n; c++) { decode; }                                 \
      }
  
@@ -15896,7 +16210,7 @@
  /* NOTES fix 135: the stable-range loop as NEON: `n` components read with memcpy (no read past
   * the element), byte-swapped and converted in one go, the missing ones taken from 0,0,0,1. Per
   * vertex the scalar loop's branch per component was 30% of the RSX thread in Boletaria. */
-@@ -365,6 +383,8 @@
+@@ -365,6 +459,8 @@
      default: { u8* d = (u8*)dst; for (u32 i = 0; i < bytes; i++) d[i] = src[i]; }
      }
  }
@@ -15905,7 +16219,7 @@
  #define RSX_FETCH_LOOP_NEON(...)                                                \
      {                                                                           \
          const uint32x4_t keep = vld1q_u32(rsx_fetch_keep[n]);                   \
-@@ -385,16 +405,49 @@
+@@ -385,16 +481,49 @@
              vst1q_f32(v, vbslq_f32(keep, got, dflt));                           \
          }                                                                       \
      }
@@ -15962,7 +16276,7 @@
          const u32 attr = plan->layout.attrs[slot];
          const rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
          const u8* base = fetch->stable_base;
-@@ -405,7 +458,7 @@
+@@ -405,7 +534,7 @@
                  if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i],
                          (float*)(out + (size_t)i * stride + slot * 16u)))
                      return 0;
@@ -15971,7 +16285,7 @@
          }
          const u32 first = fetch->stable_first;
          const u32 span = fetch->stable_last - first;
-@@ -417,22 +470,75 @@
+@@ -417,22 +546,81 @@
          if (type == RSX_VTX_TYPE_FLOAT) {
              RSX_FETCH_LOOP_NEON({ u32 t[4] = {0, 0, 0, 0}; rsx_fetch_copy(t, src, n * 4u);
                  got = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8((const u8*)t))); })
@@ -16020,6 +16334,12 @@
 +                    got = _mm_castsi128_ps(_mm_or_si128(sign, keepmag)); })
 +                return 1;
 +            }
++            if (type == RSX_VTX_TYPE_UNORM8 && rsx_vlut_u8()) {   /* B5: by the table (LD_UNORM8_LUT) */
++                const float* const lut = rsx_lut_u8;
++                RSX_FETCH_LOOP_SSE({ u32 t = 0; rsx_fetch_copy(&t, src, n);
++                    got = _mm_setr_ps(lut[t & 0xFFu], lut[(t >> 8) & 0xFFu], lut[(t >> 16) & 0xFFu], lut[t >> 24]); })
++                return 1;
++            }
 +            if (type == RSX_VTX_TYPE_UNORM8) {
 +                const __m128 k255 = _mm_set1_ps(255.0f);
 +                RSX_FETCH_LOOP_SSE({ u32 t = 0; rsx_fetch_copy(&t, src, n);
@@ -16051,7 +16371,20 @@
          }
  #endif
          switch (type) {
-@@ -454,7 +560,12 @@
+@@ -443,7 +631,11 @@
+             RSX_FETCH_LOOP(v[c] = rsx_compact_be_f16(src + c * 2))
+             break;
+         case RSX_VTX_TYPE_UNORM8:
+-            RSX_FETCH_LOOP(v[c] = src[c] / 255.0f)
++            if (rsx_vlut_u8()) {   /* B5: the table (LD_UNORM8_LUT) */
++                RSX_FETCH_LOOP(v[c] = rsx_lut_u8[src[c]])
++            } else {
++                RSX_FETCH_LOOP(v[c] = src[c] / 255.0f)
++            }
+             break;
+         case RSX_VTX_TYPE_UINT8:
+             RSX_FETCH_LOOP(v[c] = (float)src[c])
+@@ -454,7 +646,16 @@
          case RSX_VTX_TYPE_SINT16:
              RSX_FETCH_LOOP(v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]))
              break;
@@ -16059,20 +16392,24 @@
 +        case RSX_VTX_TYPE_CMP32:
 +            /* One packed BE word, whatever the size: the stable-range loop with the same arithmetic as
 +             * rsx_vertex_decode_element (it was the one-vertex path per vertex: 5.6% of the RSX thread). */
-+            RSX_FETCH_LOOP(rsx_compact_cmp32(src, v); break)
++            if (rsx_vlut_on()) {   /* B5: the tables (LD_CMP32_LUT) */
++                RSX_FETCH_LOOP(rsx_compact_cmp32_lut(src, v); break)
++            } else {
++                RSX_FETCH_LOOP(rsx_compact_cmp32(src, v); break)
++            }
 +            break;
 +        default:
              for (u32 i = 0; i < count; i++)
                  if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i],
                          (float*)(out + (size_t)i * stride + slot * 16u)))
-@@ -467,8 +578,821 @@
+@@ -467,7 +668,845 @@
  #undef RSX_FETCH_LOOP
  #if defined(__aarch64__)
  #undef RSX_FETCH_LOOP_NEON
 +#elif defined(__SSE4_1__)
 +#undef RSX_FETCH_LOOP_SSE
- #endif
- 
++#endif
++
 +#if defined(__SSE4_1__) && !defined(__aarch64__)
 +/* docs/NOTES.md 42 (render-thread finding 8): the SSE loops above cost ~30 instructions per attribute
 + * and vertex -- a jump table on the component count per element (rsx_fetch_copy), the loop
@@ -16082,7 +16419,8 @@
 + *    fixed-size loads of exactly the element's n components (never past it: a stable range may end
 + *    at the end of its mapping), the NOTES 35 conversions, the 0,0,0,1 blend by an immediate; two
 + *    vertices per step; the one-vertex path (rsx_vertex_fetch_attr_value) only outside the hot loop;
-+ *  - CMP32 as one divide of (x, y, z, 1) by (1023, 1023, 511, 1), the scalar loop's operations;
++ *  - CMP32 as one divide of (x, y, z, 1) by (1023, 1023, 511, 1), the scalar loop's operations
++ *    (B5: by the tables of rsx_vlut_on instead, the same bits, unless LD_CMP32_LUT=0);
 + *  - 256-vertex tiles, every attribute of a tile before the next one, so the tile's output
 + *    (<= 64 KB, 20 KB at 80 B) and its references stay in L1/L2.
 + * Every other attribute (divided/modulo frequency, no stable range, other types) runs the loops above
@@ -16113,6 +16451,8 @@
 +
 +#define RSX_F2_INLINE static inline __attribute__((always_inline))
 +#define RSX_F2_SNORM16_D3D 8u   /* pseudo type: SNORM16 under PS3_S1_D3D (c / 32767) */
++#define RSX_F2_CMP32_LUT   9u   /* pseudo type: CMP32 by rsx_lut_s11 / rsx_lut_s10 (B5, rsx_vlut_on) */
++#define RSX_F2_UNORM8_LUT 10u   /* pseudo type: UNORM8 by rsx_lut_u8 (B5, rsx_vlut_u8) */
 +
 +/* n components of 4, 2 or 1 byte(s) into the low lanes, exactly n * size bytes read, the rest 0. */
 +RSX_F2_INLINE __m128i rsx_f2_load4(const u8* s, const u32 n)
@@ -16190,6 +16530,15 @@
 +        got = _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_shuffle_epi8(rsx_f2_load2(s, n), swap16))),
 +                         _mm_set1_ps(32767.0f));
 +        break;
++    case RSX_F2_UNORM8_LUT:   /* B5: exactly n bytes read, lanes >= n straight from 0,0,0,1 */
++        return _mm_setr_ps(rsx_lut_u8[s[0]], n > 1 ? rsx_lut_u8[s[1]] : 0.0f,
++                           n > 2 ? rsx_lut_u8[s[2]] : 0.0f, n > 3 ? rsx_lut_u8[s[3]] : 1.0f);
++    case RSX_F2_CMP32_LUT: {  /* B5: the CMP32 case below by the tables, w = 1 */
++        u32 w;
++        memcpy(&w, s, 4);
++        w = __builtin_bswap32(w);
++        return _mm_setr_ps(rsx_lut_s11[w & 0x7FFu], rsx_lut_s11[(w >> 11) & 0x7FFu], rsx_lut_s10[w >> 22], 1.0f);
++    }
 +    default: {   /* RSX_VTX_TYPE_CMP32, whatever the size: rsx_compact_cmp32's fields, w = 1 / 1 */
 +        u32 w;
 +        memcpy(&w, s, 4);
@@ -16256,13 +16605,18 @@
 +    switch (fetch->desc.type) {
 +    case RSX_VTX_TYPE_FLOAT:   RSX_F2_N(RSX_VTX_TYPE_FLOAT)
 +    case RSX_VTX_TYPE_HALF:    RSX_F2_N(RSX_VTX_TYPE_HALF)
-+    case RSX_VTX_TYPE_UNORM8:  RSX_F2_N(RSX_VTX_TYPE_UNORM8)
++    case RSX_VTX_TYPE_UNORM8:
++        if (rsx_vlut_u8()) { RSX_F2_N(RSX_F2_UNORM8_LUT) }   /* B5 (LD_UNORM8_LUT) */
++        RSX_F2_N(RSX_VTX_TYPE_UNORM8)
 +    case RSX_VTX_TYPE_UINT8:   RSX_F2_N(RSX_VTX_TYPE_UINT8)
 +    case RSX_VTX_TYPE_SINT16:  RSX_F2_N(RSX_VTX_TYPE_SINT16)
 +    case RSX_VTX_TYPE_SNORM16:
 +        if (d3d) { RSX_F2_N(RSX_F2_SNORM16_D3D) }
 +        RSX_F2_N(RSX_VTX_TYPE_SNORM16)
-+    default:                   return rsx_f2_loop(plan, attr, refs, count, out, stride, RSX_VTX_TYPE_CMP32, 4);
++    default:
++        if (rsx_vlut_on())   /* B5 (LD_CMP32_LUT) */
++            return rsx_f2_loop(plan, attr, refs, count, out, stride, RSX_F2_CMP32_LUT, 4);
++        return rsx_f2_loop(plan, attr, refs, count, out, stride, RSX_VTX_TYPE_CMP32, 4);
 +    }
 +}
 +#undef RSX_F2_N
@@ -16597,13 +16951,21 @@
 +    switch (fetch->desc.type) {
 +    case RSX_VTX_TYPE_FLOAT:   RSX_F2_LIN_N(RSX_VTX_TYPE_FLOAT)
 +    case RSX_VTX_TYPE_HALF:    RSX_F2_LIN_N(RSX_VTX_TYPE_HALF)
-+    case RSX_VTX_TYPE_UNORM8:  RSX_F2_LIN_N(RSX_VTX_TYPE_UNORM8)
++    case RSX_VTX_TYPE_UNORM8:
++        if (rsx_vlut_u8()) { RSX_F2_LIN_N(RSX_F2_UNORM8_LUT) }   /* B5 (LD_UNORM8_LUT) */
++        RSX_F2_LIN_N(RSX_VTX_TYPE_UNORM8)
 +    case RSX_VTX_TYPE_UINT8:   RSX_F2_LIN_N(RSX_VTX_TYPE_UINT8)
 +    case RSX_VTX_TYPE_SINT16:  RSX_F2_LIN_N(RSX_VTX_TYPE_SINT16)
 +    case RSX_VTX_TYPE_SNORM16:
 +        if (d3d) { RSX_F2_LIN_N(RSX_F2_SNORM16_D3D) }
 +        RSX_F2_LIN_N(RSX_VTX_TYPE_SNORM16)
-+    default:                   rsx_f2_lin_loop(src, fstride, out, stride, count, RSX_VTX_TYPE_CMP32, 4); return;
++    default:
++        if (rsx_vlut_on()) {   /* B5 (LD_CMP32_LUT) */
++            rsx_f2_lin_loop(src, fstride, out, stride, count, RSX_F2_CMP32_LUT, 4);
++            return;
++        }
++        rsx_f2_lin_loop(src, fstride, out, stride, count, RSX_VTX_TYPE_CMP32, 4);
++        return;
 +    }
 +}
 +#undef RSX_F2_LIN_N
@@ -16828,7 +17190,7 @@
 +    if (sse && rsx_sse_fetch2_enabled())   /* docs/NOTES.md 42 */
 +        return rsx_sse_fetch2_check() ? rsx_sse_fetch2_checked(plan, refs, count, out)
 +                                      : rsx_vertex_fetch_tiled(plan, refs, count, out);
-+#endif
+ #endif
 +    const u32 stride = plan->layout.stride;
 +    for (u32 slot = 0; slot < plan->layout.count; slot++)
 +        if (!rsx_vertex_fetch_slot(plan, slot, refs, count, out, stride, sse))
@@ -16883,11 +17245,10 @@
 +#endif
 +    return rsx_vertex_fetch_range(plan, vertex_id, base_index, count, out);
 +}
-+
+ 
  static u64 rsx_vertex_remap_hash(u64 value)
  {
-     value ^= value >> 33;
-@@ -498,7 +1422,7 @@
+@@ -498,7 +1537,7 @@
          remap->occurrence_capacity = count;
      }
  
@@ -16896,7 +17257,7 @@
      /* NOTES fix 135: indices of one base over a dense range (nearly every indexed draw) need no
       * hash table: a stamped array over the range, one thread only (the RSX thread on this host).
       * Same output as the table below, in the same order. */
-@@ -607,6 +1531,73 @@
+@@ -607,6 +1646,73 @@
          }
      }
      *unique_count = unique;
@@ -24393,7 +24754,7 @@
      }
 --- /dev/null
 +++ b/libs/video/tests/test_vertex_fetch_sse2.c
-@@ -0,0 +1,1003 @@
+@@ -0,0 +1,1322 @@
 +/*
 + * docs/NOTES.md 42 (render-thread finding 8): LD_SSE_FETCH2 -- rsx_vertex_fetch_many's specialised
 + * (type, component count) SSE4.1 loops in 256-vertex tiles -- against the scalar loops
@@ -24416,11 +24777,16 @@
 + *    scalar loops' over live memory.
 + *  - LD_FETCH_RANGE2 (render plan round 3, item 10a): rsx_vertex_fetch_linear against
 + *    rsx_vertex_fetch_range and the scalar loops (see linear_tests), and LD_FETCH_RANGE2_CHECK.
++ *  - Render plan 60.2 item B5: the CMP32 / UNORM8 lookup tables (LD_CMP32_LUT, LD_UNORM8_LUT) against
++ *    the division formula and through every path with and without them (see lut_tests); lut_bench
++ *    under "bench". The sections above run with the tables as the knobs set them (CMP32 on unless
++ *    LD_CMP32_LUT=0, UNORM8 off unless LD_UNORM8_LUT=1): run the test with LD_UNORM8_LUT=1 and with
++ *    LD_CMP32_LUT=0 too.
 + * The process runs itself again under PS3_S1_D3D=1 for the other SNORM16 mapping.
 + *
 + * Build and run (from deps/ps3recomp, x86-64 host; the runtime is built -msse4.1):
 + *   clang -std=gnu17 -O2 -msse4.1 -Wall -Wextra -Wno-unused-parameter -I include -I libs/video \
-+ *     -o /tmp/test_vertex_fetch_sse2 libs/video/tests/test_vertex_fetch_sse2.c libs/video/rsx_dispatch.c
++ *     -o /tmp/test_vertex_fetch_sse2 libs/video/tests/test_vertex_fetch_sse2.c libs/video/rsx_dispatch.c -lpthread
 + *   /tmp/test_vertex_fetch_sse2 [random draws, default 40000] [bench]
 + */
 +#include <stddef.h>
@@ -25271,6 +25637,317 @@
 +    free(o_lin);
 +}
 +
++/* ---------------------------------------------------------------------------------------------------
++ * Render plan 60.2 item B5: CMP32 and UNORM8 by lookup table (rsx_vlut_on / rsx_vlut_u8, LD_CMP32_LUT,
++ * LD_UNORM8_LUT).
++ *  - A concurrent first use (8 threads) fills the tables once; LD_CMP32_LUT=0 turns them off,
++ *    LD_UNORM8_LUT=1 turns the UNORM8 one on (and not without CMP32's).
++ *  - Every entry against the division formula (divisor through a volatile, so a real division), bit for
++ *    bit; every field value through rsx_compact_cmp32 / rsx_f2_decode both ways and against
++ *    rsx_vertex_decode_element; every byte in every lane, n = 1..4. The reciprocal multiply's
++ *    mismatches counted, to show why the tables.
++ *  - Random 32-bit records through the scalar and SSE decoders both ways (memcmp of the floats).
++ *  - Random plans biased to CMP32 / UNORM8 through every mode (scalar loops, NOTES 35, LD_SSE_FETCH2,
++ *    LD_FETCH_RANGE2) with the tables and without: the same result and bytes.
++ * --------------------------------------------------------------------------------------------------- */
++#include <pthread.h>
++
++/* both tables on or both off (they are filled by then) */
++static void lut_set(int on) { rsx_vlut_state = on ? 2 : 3; rsx_vlut_u8_on = on; }
++
++static float div_old(s32 v, float k)
++{
++    volatile float kv = k;   /* a division at run time, not folded */
++    return (float)v / kv;
++}
++static float div_old_u8(u32 b, float k)
++{
++    volatile float kv = k;
++    const u8 byte = (u8)b;
++    return byte / kv;
++}
++static int same_bits(float a, float b) { return !memcmp(&a, &b, 4); }
++static u32 fb(float f) { u32 u; memcpy(&u, &f, 4); return u; }
++
++static volatile int lut_go;
++static int lut_thread_got[8];
++static void* lut_thread(void* p)
++{
++    const int i = (int)(intptr_t)p;
++    while (!lut_go) {}
++    lut_thread_got[i] = rsx_vlut_on();
++    return NULL;
++}
++
++/* A plan's set types turned into CMP32 / UNORM8 (2 of 3), stable ranges moved to the guard page again. */
++static void bias_lut_types(rsx_vertex_fetch_plan* plan)
++{
++    for (u32 s = 0; s < plan->layout.count; s++) {
++        const u32 a = plan->layout.attrs[s];
++        rsx_vertex_fetch_attr* f = &plan->attr[a];
++        if (!f->desc.type || rnd() % 3 == 0) continue;
++        f->desc.type = (rnd() & 1) ? RSX_VTX_TYPE_CMP32 : RSX_VTX_TYPE_UNORM8;
++        f->elem_size = rsx_vertex_attrib_size(f->desc.type, f->desc.size);
++        if (!f->stable_base) continue;
++        if (!f->elem_size) { f->stable_base = NULL; continue; }
++        const u64 need = (u64)(f->stable_last - f->stable_first) * f->stride + f->elem_size;
++        if (need > REG) { f->stable_base = NULL; continue; }
++        f->stable_base = region[a] + REG - need;
++    }
++}
++
++static void lut_tests(long iters)
++{
++    const char* env = getenv("LD_CMP32_LUT");
++    const char* env8 = getenv("LD_UNORM8_LUT");
++    char saved[16] = {0}, saved8[16] = {0};
++    if (env) snprintf(saved, sizeof saved, "%s", env);
++    if (env8) snprintf(saved8, sizeof saved8, "%s", env8);
++
++    /* 1. First use from 8 threads at once; the knob. */
++    memset(rsx_lut_s11, 0, sizeof rsx_lut_s11); memset(rsx_lut_s10, 0, sizeof rsx_lut_s10);
++    memset(rsx_lut_u8, 0, sizeof rsx_lut_u8);
++    setenv("LD_CMP32_LUT", "1", 1);
++    setenv("LD_UNORM8_LUT", "1", 1);
++    rsx_vlut_state = 0;
++    lut_go = 0;
++    pthread_t th[8];
++    for (int i = 0; i < 8; i++) pthread_create(&th[i], NULL, lut_thread, (void*)(intptr_t)i);
++    lut_go = 1;
++    for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
++    for (int i = 0; i < 8; i++) CHECK(lut_thread_got[i] == 1, "lut: thread %d saw the tables off", i);
++    CHECK(rsx_vlut_state == 2, "lut: state %d after the first use, expected 2", rsx_vlut_state);
++    CHECK(rsx_vlut_u8() == 1, "lut: LD_UNORM8_LUT=1 left the UNORM8 table off");
++    setenv("LD_CMP32_LUT", "0", 1);
++    rsx_vlut_state = 0;
++    CHECK(rsx_vlut_on() == 0 && rsx_vlut_u8() == 0 && rsx_vlut_state == 3, "lut: LD_CMP32_LUT=0 left a table on");
++    unsetenv("LD_CMP32_LUT");
++    unsetenv("LD_UNORM8_LUT");
++    rsx_vlut_state = 0;
++    CHECK(rsx_vlut_on() == 1 && rsx_vlut_u8() == 0, "lut: defaults are not CMP32 on, UNORM8 off");
++    lut_set(1);
++
++    /* 2. Every entry, every field value, every byte. */
++    long bad = 0, mul_bad11 = 0, mul_bad10 = 0, mul_bad8 = 0;
++    const float r1023 = 1.0f / 1023.0f, r511 = 1.0f / 511.0f, r255 = 1.0f / 255.0f;
++    for (u32 raw = 0; raw < 2048; raw++) {
++        const s32 x = (s32)(raw << 21) >> 21;
++        const float ref = div_old(x, 1023.0f);
++        if (!same_bits(rsx_lut_s11[raw], ref)) { bad++; CHECK(0, "lut: s11[%u] %a, formula %a", raw, rsx_lut_s11[raw], ref); }
++        if (!same_bits((float)x * r1023, ref)) mul_bad11++;
++    }
++    for (u32 raw = 0; raw < 1024; raw++) {
++        const s32 z = (s32)(raw << 22) >> 22;
++        const float ref = div_old(z, 511.0f);
++        if (!same_bits(rsx_lut_s10[raw], ref)) { bad++; CHECK(0, "lut: s10[%u] %a, formula %a", raw, rsx_lut_s10[raw], ref); }
++        if (!same_bits((float)z * r511, ref)) mul_bad10++;
++    }
++    for (u32 b = 0; b < 256; b++) {
++        const float ref = div_old_u8(b, 255.0f);
++        if (!same_bits(rsx_lut_u8[b], ref)) { bad++; CHECK(0, "lut: u8[%u] %a, formula %a", b, rsx_lut_u8[b], ref); }
++        if (!same_bits((float)b * r255, ref)) mul_bad8++;
++    }
++    long field_checks = 0;
++    for (u32 field = 0; field < 3; field++)
++        for (u32 raw = 0; raw < (field < 2 ? 2048u : 1024u); raw++)
++            for (int k = 0; k < 4; k++) {
++                u32 w = rnd() ^ (rnd() << 16);
++                if (field == 0) w = (w & ~0x7FFu) | raw;
++                else if (field == 1) w = (w & ~(0x7FFu << 11)) | (raw << 11);
++                else w = (w & 0x003FFFFFu) | (raw << 22);
++                const u8 be[4] = {(u8)(w >> 24), (u8)(w >> 16), (u8)(w >> 8), (u8)w};
++                float a[4], b[4], c[4], d[4], e[4];
++                rsx_compact_cmp32(be, a);
++                rsx_compact_cmp32_lut(be, b);
++                _mm_storeu_ps(c, rsx_f2_decode(be, RSX_VTX_TYPE_CMP32, 4));
++                _mm_storeu_ps(d, rsx_f2_decode(be, RSX_F2_CMP32_LUT, 4));
++                rsx_vertex_decode_element(RSX_VTX_TYPE_CMP32, 1 + (u32)k, be, e);
++                CHECK(!memcmp(a, b, 16) && !memcmp(a, c, 16) && !memcmp(a, d, 16) && !memcmp(a, e, 16),
++                      "lut: CMP32 %08X field %u: scalar %08X lut-scalar %08X sse %08X lut-sse %08X element %08X",
++                      w, field, fb(a[field]), fb(b[field]), fb(c[field]), fb(d[field]), fb(e[field]));
++                field_checks++;
++            }
++    for (u32 n = 1; n <= 4; n++)
++        for (u32 b = 0; b < 256; b++)
++            for (u32 lane = 0; lane < n; lane++) {
++                u8 src[4];
++                for (int i = 0; i < 4; i++) src[i] = (u8)rnd();
++                src[lane] = (u8)b;
++                float a[4], o[4];
++                const __m128 lut = n == 1 ? rsx_f2_decode(src, RSX_F2_UNORM8_LUT, 1)
++                                 : n == 2 ? rsx_f2_decode(src, RSX_F2_UNORM8_LUT, 2)
++                                 : n == 3 ? rsx_f2_decode(src, RSX_F2_UNORM8_LUT, 3)
++                                          : rsx_f2_decode(src, RSX_F2_UNORM8_LUT, 4);
++                const __m128 old = n == 1 ? rsx_f2_decode(src, RSX_VTX_TYPE_UNORM8, 1)
++                                 : n == 2 ? rsx_f2_decode(src, RSX_VTX_TYPE_UNORM8, 2)
++                                 : n == 3 ? rsx_f2_decode(src, RSX_VTX_TYPE_UNORM8, 3)
++                                          : rsx_f2_decode(src, RSX_VTX_TYPE_UNORM8, 4);
++                _mm_storeu_ps(a, lut); _mm_storeu_ps(o, old);
++                CHECK(!memcmp(a, o, 16), "lut: UNORM8 n %u byte %u lane %u: %08X %08X %08X %08X vs %08X %08X %08X %08X",
++                      n, b, lane, fb(a[0]), fb(a[1]), fb(a[2]), fb(a[3]), fb(o[0]), fb(o[1]), fb(o[2]), fb(o[3]));
++                field_checks++;
++            }
++
++    /* 3. Random 32-bit records through the decoders. */
++    const long nrec = iters >= 10000 ? 1L << 24 : 1L << 18;
++    long rec_bad = 0;
++    for (long i = 0; i < nrec; i++) {
++        const u32 w = rnd() ^ (rnd() << 16);
++        const u8 be[4] = {(u8)(w >> 24), (u8)(w >> 16), (u8)(w >> 8), (u8)w};
++        float a[4], b[4], c[4], d[4], u[4], v[4];
++        rsx_compact_cmp32(be, a);
++        rsx_compact_cmp32_lut(be, b);
++        _mm_storeu_ps(c, rsx_f2_decode(be, RSX_VTX_TYPE_CMP32, 4));
++        _mm_storeu_ps(d, rsx_f2_decode(be, RSX_F2_CMP32_LUT, 4));
++        _mm_storeu_ps(u, rsx_f2_decode(be, RSX_VTX_TYPE_UNORM8, 4));
++        _mm_storeu_ps(v, rsx_f2_decode(be, RSX_F2_UNORM8_LUT, 4));
++        if (memcmp(a, b, 16) || memcmp(a, c, 16) || memcmp(a, d, 16) || memcmp(u, v, 16)) {
++            rec_bad++;
++            CHECK(0, "lut: random record %08X differs", w);
++        }
++    }
++
++    /* 4. Random plans biased to CMP32 / UNORM8: every mode, tables on vs off. */
++    u8* o_off = malloc(OUTMAX);
++    u8* o_on = malloc(OUTMAX);
++    if (!o_off || !o_on) exit(2);
++    long plans = 0, plans_ok = 0, lin_calls = 0;
++    const long piters = iters / 4 + 200;
++    for (long it = 0; it < piters; it++) {
++        if (it % 100 == 0)
++            for (int r = 0; r < NREG; r++) fill(region[r] + REG - (128 << 10), 128 << 10, (it / 100) % 2);
++        for (int l = 0; l < 2; l++) mapped_end[l] = (rnd() % 4 == 0) ? rnd() % GUEST : GUEST;
++        rsx_vertex_fetch_plan plan;
++        u32 first, span;
++        random_plan(&plan, &first, &span);
++        bias_lut_types(&plan);
++        const u32 count = 1 + rnd() % 1500u;
++        for (u32 i = 0; i < count; i++) {
++            u32 el = first + rnd() % (span + 1);
++            if (rnd() % 24 == 0) el = rnd() % 5000u;
++            refs[i].base_index = 0;
++            refs[i].vertex_id = el;
++        }
++        const size_t bytes = (size_t)count * plan.layout.stride;
++        for (int mode = 0; mode < 3; mode++) {
++            const int fillb = (int)(rnd() & 0xFF);
++            memset(o_off, fillb, bytes); memset(o_on, fillb, bytes);
++            lut_set(0);
++            const int r0 = fetch_mode(mode, &plan, refs, count, o_off);
++            lut_set(1);
++            const int r1 = fetch_mode(mode, &plan, refs, count, o_on);
++            CHECK(r0 == r1, "lut plan %ld mode %d: result off %d, on %d", it, mode, r0, r1);
++            if (r0 && r1 && memcmp(o_off, o_on, bytes)) {
++                CHECK(0, "lut plan %ld mode %d: bytes differ with the tables", it, mode);
++                first_diff("lut", "on vs off", &plan, o_on, o_off, bytes);
++            }
++            plans_ok += r0 && r1;
++        }
++        {   /* LD_FETCH_RANGE2 over a run inside the range, plus the fallback */
++            const u32 lc = 1 + rnd() % (span + 1);
++            const u32 vid = first + rnd() % (span + 2 - lc);
++            const size_t lb = (size_t)lc * plan.layout.stride;
++            rsx_sse_fetch_on = 1; rsx_sse_fetch2_on = 1;
++            memset(o_off, 0x5A, lb); memset(o_on, 0x5A, lb);
++            lut_set(0);
++            const int r0 = rsx_vertex_fetch_linear(&plan, vid, 0, lc, o_off, 0);
++            lut_set(1);
++            const int r1 = rsx_vertex_fetch_linear(&plan, vid, 0, lc, o_on, 0);
++            CHECK(r0 == r1, "lut linear %ld: result off %d, on %d", it, r0, r1);
++            if (r0 && r1 && memcmp(o_off, o_on, lb)) {
++                CHECK(0, "lut linear %ld: bytes differ with the tables", it);
++                first_diff("lut", "linear on vs off", &plan, o_on, o_off, lb);
++            }
++            lin_calls += rsx_f2_lin_eligible(&plan, vid, 0, lc, o_on);
++        }
++        plans++;
++    }
++    free(o_off);
++    free(o_on);
++    printf("lut (B5): tables %ld bad; %ld field/byte cases, %ld random records (%ld bad), %ld plans x 3 modes "
++           "(%ld fetched), %ld LD_FETCH_RANGE2 fast calls; reciprocal multiply would differ in %ld/2048, %ld/1024, "
++           "%ld/256\n", bad, field_checks, nrec, rec_bad, plans, plans_ok, lin_calls, mul_bad11, mul_bad10, mul_bad8);
++
++    /* back to the knob as the environment set it */
++    if (env) setenv("LD_CMP32_LUT", saved, 1); else unsetenv("LD_CMP32_LUT");
++    if (env8) setenv("LD_UNORM8_LUT", saved8, 1); else unsetenv("LD_UNORM8_LUT");
++    rsx_vlut_state = 0;
++    (void)rsx_vlut_on();
++}
++
++/* Per element, old vs new, in L1 (4096 elements) and over 2 MB in / 8 MB out (L2/L3). */
++static void lut_bench(void)
++{
++    enum { REPS = 2000 };
++    static const u32 counts[2] = {4096, 1u << 19};
++    lut_set(1);
++    u8* outb = o_sse2;   /* OUTMAX = 8 MB: 16 B per element */
++    for (int sz = 0; sz < 2; sz++) {
++        const u32 N = counts[sz];
++        u8* src = region[1] + REG - (size_t)N * 4;
++        fill(src, (size_t)N * 4, 0);
++        const int reps = sz ? 20 : REPS;
++        double best[4];
++        for (int m = 0; m < 4; m++) {
++            best[m] = 1e9;
++            for (int rep = 0; rep < reps; rep++) {
++                const double t0 = now_s();
++                switch (m) {
++                case 0: rsx_f2_lin_loop(src, 4, outb, 16, N, RSX_VTX_TYPE_CMP32, 4); break;
++                case 1: rsx_f2_lin_loop(src, 4, outb, 16, N, RSX_F2_CMP32_LUT, 4); break;
++                case 2: rsx_f2_lin_loop(src, 4, outb, 16, N, RSX_VTX_TYPE_UNORM8, 4); break;
++                default: rsx_f2_lin_loop(src, 4, outb, 16, N, RSX_F2_UNORM8_LUT, 4); break;
++                }
++                __asm__ volatile("" ::: "memory");
++                const double t = now_s() - t0;
++                if (t < best[m]) best[m] = t;
++            }
++        }
++        printf("  lut bench rsx_f2_decode kernel (%u packed elements): CMP32 %.3f -> %.3f ns/elem (%.2fx), "
++               "UNORM8 n4 %.3f -> %.3f (%.2fx)\n", N, best[0] * 1e9 / N, best[1] * 1e9 / N, best[0] / best[1],
++               best[2] * 1e9 / N, best[3] * 1e9 / N, best[2] / best[3]);
++    }
++    /* the real paths: one attribute at a 24 B stride, 10k shuffled references (as bench()), per mode */
++    static const struct { u32 type, size; const char* name; } cfg[5] = {
++        {RSX_VTX_TYPE_CMP32, 1, "CMP32    "}, {RSX_VTX_TYPE_UNORM8, 4, "UNORM8 n4"},
++        {RSX_VTX_TYPE_UNORM8, 3, "UNORM8 n3"}, {RSX_VTX_TYPE_UNORM8, 2, "UNORM8 n2"},
++        {RSX_VTX_TYPE_UNORM8, 1, "UNORM8 n1"}};
++    static const char* const mname[4] = {"scalar loops", "NOTES 35", "LD_SSE_FETCH2", "LD_FETCH_RANGE2"};
++    enum { V = 10000 };
++    u8* src = region[2] + REG - (size_t)V * 24;
++    fill(src, (size_t)V * 24, 0);
++    for (u32 i = 0; i < V; i++) { refs[i].vertex_id = i; refs[i].base_index = 0; }
++    for (u32 i = 0; i + 8 < V; i += 3) {
++        const u32 j = i + rnd() % 8;
++        const rsx_vertex_ref t = refs[i]; refs[i] = refs[j]; refs[j] = t;
++    }
++    for (int c = 0; c < 5; c++) {
++        rsx_vertex_fetch_plan plan;
++        memset(&plan, 0, sizeof plan);
++        rsx_vertex_layout_plan_init(&plan.layout, 1u << 2);
++        rsx_vertex_fetch_attr* f = &plan.attr[2];
++        f->desc.type = cfg[c].type; f->desc.size = cfg[c].size;
++        f->elem_size = rsx_vertex_attrib_size(cfg[c].type, cfg[c].size); f->stride = f->desc.stride = 24;
++        f->stable_base = src; f->stable_first = 0; f->stable_last = V - 1;
++        printf("  lut bench %s ns/vertex off -> on:", cfg[c].name);
++        for (int m = 0; m < 4; m++) {
++            double b[2] = {1e9, 1e9};
++            for (int rep = 0; rep < 1000; rep++)
++                for (int on = 0; on < 2; on++) {
++                    lut_set(on);
++                    const double t0 = now_s();
++                    if (m < 3) fetch_mode(m, &plan, refs, V, outb);
++                    else { rsx_sse_fetch_on = 1; rsx_sse_fetch2_on = 1; rsx_vertex_fetch_linear(&plan, 0, 0, V, outb, 0); }
++                    const double t = now_s() - t0;
++                    if (t < b[on]) b[on] = t;
++                }
++            printf(" %s %.3f -> %.3f (%.2fx)%s", mname[m], b[0] * 1e9 / V, b[1] * 1e9 / V, b[0] / b[1], m < 3 ? "," : "\n");
++        }
++    }
++    rsx_vlut_state = 0;
++    (void)rsx_vlut_on();
++}
++
 +int main(int argc, char** argv)
 +{
 +    const int d3d_child = getenv("PS3_S1_D3D") != NULL;
@@ -25358,6 +26035,9 @@
 +    /* 4. LD_FETCH_RANGE2 (render plan round 3, item 10a). */
 +    linear_tests(iters / 4 + 100);
 +
++    /* 5. B5: CMP32 / UNORM8 tables (LD_CMP32_LUT, LD_UNORM8_LUT). */
++    lut_tests(iters);
++
 +    unsigned long long fast = 0;
 +    for (int t = 1; t <= 7; t++)
 +        for (int n = 1; n <= 4; n++) fast += fast_elems[t][n];
@@ -25376,7 +26056,7 @@
 +            if ((t != RSX_VTX_TYPE_CMP32 || n == 4) && fast_elems[t][n] < 100000) exercised = 0;
 +    if (iters >= 10000 && !exercised) { printf("FAIL: too few cases exercised a path\n"); fails++; }
 +
-+    if (want_bench && !d3d_child) bench();
++    if (want_bench && !d3d_child) { bench(); lut_bench(); }
 +
 +    int status = fails ? 1 : 0;
 +    if (!d3d_child) {   /* the other SNORM16 mapping */
@@ -25617,7 +26297,44 @@
      DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
      /* Report early and often at first, then settle. Every profile so far was
       * taken in the steady state -- long after the R3000 stopped dispatching --
-@@ -1002,10 +1005,19 @@
+@@ -968,8 +971,34 @@
+           const uint32_t sc = t < 64u ? g_sc_inflight[t] : 0;
+           char scs[32] = "";
+           if (sc) snprintf(scs, sizeof scs, "  in syscall %u", sc);
+-          fprintf(stderr, "[WATCHDOG]   guest-tid %-3u lr=0x%08X  r3=0x%08X sp=0x%08X%s\n",
+-                  t, (uint32_t)c->lr, (uint32_t)c->gpr[3], (uint32_t)c->gpr[1], scs); }
++          fprintf(stderr, "[WATCHDOG]   guest-tid %-3u lr=0x%08X  r3=0x%08X sp=0x%08X r30=0x%08X r31=0x%08X%s\n",
++                  t, (uint32_t)c->lr, (uint32_t)c->gpr[3], (uint32_t)c->gpr[1], (uint32_t)c->gpr[30],
++                  (uint32_t)c->gpr[31], scs);
++          /* A thread in func_000B1FD0's usleep(30) poll of a job-chain manager's lap status word (The Amazing
++           * Spider-Man, NOTES 56): r31 = the polled word (obj+0x78 or +0x7C), and the caller's r31 (= the manager)
++           * is saved at sp+0x8A8. Dump both candidate managers so a stall names the chain and the lap. */
++          const uint32_t lr = (uint32_t)c->lr;
++          if (lr == 0x000B25F8u || lr == 0x000B216Cu || lr == 0x000B26E8u) {
++              auto ok = [](uint32_t ea, uint32_t n) { return (ea >= 0x10000u && ea + n <= 0x10000000u) ||
++                                                             (ea >= 0xD0000000u && ea + n <= 0xD1000000u); };
++              auto rd = [](uint32_t ea) { const uint8_t* q = vm_base + ea;
++                                          return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3]; };
++              const uint32_t poll = (uint32_t)c->gpr[31], sp = (uint32_t)c->gpr[1];
++              const uint32_t sobj = ok(sp + 0x8A8u, 8) ? rd(sp + 0x8ACu) : 0;
++              uint32_t objs[3] = { sobj, (poll & ~7u) - 0x78u, (poll & ~7u) - 0x80u };
++              fprintf(stderr, "[WATCHDOG]     lap wait: polls 0x%08X = 0x%08X; saved obj (sp+0x8A8) = 0x%08X\n",
++                      poll, ok(poll, 4) ? rd(poll) : 0xDEADBEEFu, sobj);
++              for (int k = 0; k < 3; k++) {
++                  const uint32_t o = objs[k];
++                  if (!ok(o, 0xA0) || (k > 0 && o == objs[0])) continue;
++                  fprintf(stderr, "[WATCHDOG]     obj 0x%08X:", o);
++                  for (uint32_t off = 0; off < 0xA0; off += 4) {
++                      if ((off & 31) == 0) fprintf(stderr, "\n[WATCHDOG]       +%03X:", off);
++                      fprintf(stderr, " %08X", rd(o + off));
++                  }
++                  fprintf(stderr, "\n");
++              }
++          } }
+         /* With BCTRL_RING armed, follow it with that thread's recent INDIRECT
+          * targets. lr cannot see those (bctrl does not write it), so for a
+          * thread looping on a vtable call the ring is the only record of where
+@@ -1002,10 +1031,19 @@
   * lines both sides update; letting the PPU commit over an SPU update corrupted
   * the queue into a cycle that an SPU task then walked forever.
   * Called (via spu_coh_notify_write) for every write to an SPU-reserved line. */
@@ -25638,7 +26355,7 @@
  #endif
      const uint32_t line = ea & ~127u;
      ppu_context* self = g_active_ctx;
-@@ -1024,7 +1036,7 @@
+@@ -1024,7 +1062,7 @@
  {
      uint64_t a = (uint32_t)addr;   /* match the inline guard: reserve_addr holds (uint32_t)ea */
  #ifdef PPU_RESV_ADDR_T
@@ -26111,6 +26828,123 @@
          return 1;
  
      default:
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -295,6 +295,69 @@
+         __atomic_sub_fetch(&s_coh_unslotted, 1, __ATOMIC_RELAXED);
+     }
+ }
++
++/* List nodes without malloc/free per job (plan60_2 A3a). A pooled job context was listed by its
++ * first GETLLAR and unlisted at job end, and both did a malloc or free under the lock-line lock,
++ * thousands of times a frame. Nodes now come from a free list kept under that lock (a static
++ * block first, then 64-node chunks that are never returned), so a job reuses the node its
++ * predecessor just gave back. The node stays separate from the spu_context on purpose: contexts
++ * are memset while listed (spu_context_init on a raw SPU restart; see spu_coh_reserve), which
++ * would cut the list at an embedded node and lose every holder behind it.
++ * SPU_COH_EMBED=0 = malloc per node and free at unlisting, and the two unlocked "is ctx listed at
++ * all" tests below off (spu_coh_reserve always walks, spu_coh_unregister always locks), as before. */
++#define SPU_COH_NODE_STATIC 128
++#define SPU_COH_NODE_CHUNK  64
++static spu_coh_entry  s_coh_node_static[SPU_COH_NODE_STATIC];   /* under the lock */
++static int            s_coh_node_static_used;                   /* under the lock */
++static spu_coh_entry* s_coh_node_free;                          /* under the lock */
++static int s_coh_pool_on = -1;
++
++static inline int spu_coh_pool(void)
++{
++    if (s_coh_pool_on < 0) { const char* e = getenv("SPU_COH_EMBED"); s_coh_pool_on = !(e && *e == '0'); }
++    return s_coh_pool_on;
++}
++
++/* Under the lock. NULL only when the heap is exhausted. */
++static spu_coh_entry* spu_coh_node_alloc(void)
++{
++    if (!spu_coh_pool()) return (spu_coh_entry*)malloc(sizeof(spu_coh_entry));
++    spu_coh_entry* e = s_coh_node_free;
++    if (e) { s_coh_node_free = e->next; return e; }
++    if (s_coh_node_static_used < SPU_COH_NODE_STATIC) return &s_coh_node_static[s_coh_node_static_used++];
++    spu_coh_entry* chunk = (spu_coh_entry*)malloc(SPU_COH_NODE_CHUNK * sizeof(spu_coh_entry));
++    if (!chunk) return NULL;
++    for (int i = SPU_COH_NODE_CHUNK - 1; i >= 1; i--) { chunk[i].next = s_coh_node_free; s_coh_node_free = &chunk[i]; }
++    return &chunk[0];
++}
++
++/* Under the lock: the node is already unlinked and its slot dropped. */
++static void spu_coh_node_free(spu_coh_entry* e)
++{
++    if (!spu_coh_pool()) { free(e); return; }
++    e->ctx = NULL;
++    e->slot = 0;
++    e->next = s_coh_node_free;
++    s_coh_node_free = e;
++}
++
++/* Can s_coh_ctxs hold a node for ctx? 0 means certainly not. A listed context either has
++ * coh_listed/coh_slot set, or -- memset while listed -- its node still owns a slot whose
++ * s_coh_slot_ctx is ctx (taken by this thread, or re-asserted by spu_coh_reserve), or the node
++ * is unslotted and s_coh_unslotted is nonzero. Exact under the lock. Without it, only for a
++ * ctx whose owner is the calling thread: no other thread links or unlinks that ctx's node
++ * (spu_coh_forget_range runs on the exiting thread for its own stack), so the reads that
++ * matter are this thread's own earlier writes; any other slot changing under us is not ctx. */
++static int spu_coh_maybe_listed(const spu_context* ctx)
++{
++    if (!spu_coh_pool()) return 1;
++    if (__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) || ctx->coh_slot) return 1;
++    if (__atomic_load_n(&s_coh_unslotted, __ATOMIC_RELAXED)) return 1;
++    const int n = __atomic_load_n(&s_coh_nslot, __ATOMIC_RELAXED);
++    for (int i = 0; i < n; i++)
++        if (__atomic_load_n(&s_coh_slot_ctx[i], __ATOMIC_RELAXED) == ctx) return 1;
++    return 0;
++}
+ static spu_coh_watch* s_coh_watches;
+ /* fix 90: one bit per watched line hash, on a cache line of its own. Every
+  * coherent store calls spu_coh_wake_watches, and walking the list there meant
+@@ -322,6 +385,8 @@
+         g_spu_coh_bits = s_coh_bitmap;
+ 
+     if (!ctx) return;
++    /* A3a: a context no node can name (a pooled job context's first GETLLAR) skips the walk. */
++    if (spu_coh_maybe_listed(ctx))
+     for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next)
+         if (entry->ctx == ctx) {
+             /* The node is the slot's owner of record: a context re-initialised while listed
+@@ -332,7 +397,7 @@
+             spu_coh_publish(ctx, ea);
+             return;
+         }
+-    spu_coh_entry* entry = (spu_coh_entry*)malloc(sizeof(*entry));
++    spu_coh_entry* entry = spu_coh_node_alloc();   /* A3a: from the free list */
+     if (!entry) {
+         fprintf(stderr, "[spu-coh] cannot register reservation holder %p\n", (void*)ctx);
+         fflush(stderr);
+@@ -393,6 +458,8 @@
+ void spu_coh_unregister(spu_context* ctx)
+ {
+     if (!ctx) return;
++    /* A3a: a job that never reserved a line has nothing listed; do not take the lock for it. */
++    if (!spu_coh_maybe_listed(ctx)) return;
+     /* Under the lock-line lock, which every walker of s_coh_ctxs holds: a
+      * notifier that loaded this pointer just before removal would
+      * otherwise go on dereferencing it after the job returned and its stack
+@@ -404,7 +471,7 @@
+         spu_coh_entry* entry = *link;
+         *link = entry->next;
+         spu_coh_slot_drop(entry);
+-        free(entry);
++        spu_coh_node_free(entry);
+         break;
+     }
+     ctx->coh_slot = 0;
+@@ -431,7 +498,7 @@
+                         (void*)c, entry->ctx->image_id);
+             *link = entry->next;
+             spu_coh_slot_drop(entry);
+-            free(entry);
++            spu_coh_node_free(entry);
+         } else {
+             link = &entry->next;
+         }
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -578,6 +578,14 @@
@@ -26377,12 +27211,32 @@
  static inline u128 spu_rotm_ref(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=(0-b._u32[i])&0x3F; r._u32[i]=(sh>31)?0:(a._u32[i]>>sh); } return r; }
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
-@@ -35,13 +35,20 @@
+@@ -35,13 +35,42 @@
   * exact.
   */
  
 +#if defined(SPU_JOB_RZ) && (defined(__x86_64__) || defined(_M_X64))
 +#include <immintrin.h>
++#endif
++/* The fused binary copy + compare (spurs_job_copy_compare below). SSE2 is the x86-64 baseline; the AVX2
++ * variant is compiled with a target attribute and picked at run time, so only clang/gcc build it. */
++#if defined(__x86_64__) || defined(_M_X64)
++#  include <emmintrin.h>
++#  if defined(__SSE4_1__)
++#    include <smmintrin.h>
++#  endif
++#  if defined(__clang__) || defined(__GNUC__)
++#    define SPURS_JOB_CMP_AVX2 1
++#    include <immintrin.h>
++#    if defined(_MSC_VER)
++#      include <intrin.h>   /* __cpuid, __cpuidex */
++#    else
++#      include <cpuid.h>    /* __get_cpuid, __cpuid_count */
++#    endif
++#  endif
++#elif defined(__ARM_NEON) || defined(__aarch64__)
++#  include <arm_neon.h>
++#  define SPURS_JOB_CMP_NEON 1
 +#endif
  #include "spu_coherency.h"
  #include "spu_workload.h"
@@ -26394,11 +27248,13 @@
  #include <string.h>
 +#if defined(_MSC_VER) || defined(_WIN32)
 +#  include <malloc.h>   /* _aligned_malloc */
++#else
++#  include <pthread.h>  /* pthread_key_t: the per-thread job context (SPURS_JCTX_TLS) */
 +#endif
  #include "ps3emu/log_first.h"
  
  extern uint8_t* vm_base;
-@@ -155,6 +162,118 @@
+@@ -155,10 +184,366 @@
  SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
  void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
  
@@ -26478,10 +27334,94 @@
 +#endif
 +}
 +
++/* ---- one cached context per thread, in front of the pool (SPURS_JCTX_TLS) --
++ * The persistent walker threads (jl/jc) run a job every few microseconds. Through the shared LIFO the context
++ * they release is often popped by a walker on another core, so the job's 30-60 KB of LS starts out in a
++ * foreign L2, and each job pays two round trips on the pool's lock line. A thread therefore keeps the last
++ * context it released in a thread slot and takes it back first. A thread that exits returns its cached
++ * context to the pool (FLS callback / pthread key destructor), so the short-lived threads that also run jobs
++ * do not leak one each. Nested jobs on one thread simply miss the slot and use the pool. The context is
++ * reset (jctx_reset) after every acquire exactly as before.
++ * SPURS_JCTX_TLS=0: the pool alone (the old behaviour). */
++static int jctx_tls_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("SPURS_JCTX_TLS"); on = !(e && *e == '0'); }
++    return on;
++}
++
++/* Pool push. bounded: give up (leak the context) rather than spin forever -- a thread-exit callback can run
++ * at process exit, after another thread was terminated while holding the lock. */
++static void jctx_pool_push(spurs_job_ctx_slot* s, int bounded)
++{
++    if (bounded) {
++        int got = 0;
++        for (int i = 0; i < (1 << 16) && !got; i++)
++#if defined(_MSC_VER) && !defined(__clang__)
++            got = _InterlockedExchange(&s_jctx_lock.lock, 1) == 0;
++#else
++            got = __atomic_exchange_n(&s_jctx_lock.lock, 1, __ATOMIC_ACQUIRE) == 0;
++#endif
++        if (!got) return;
++    } else {
++        SPU_CH_LOCK(&s_jctx_lock);
++    }
++    s->next = s_jctx_free;
++    s_jctx_free = s;
++    SPU_CH_UNLOCK(&s_jctx_lock);
++}
++
++#ifdef _WIN32
++static DWORD s_jctx_fls = FLS_OUT_OF_INDEXES;
++static volatile LONG s_jctx_fls_state;   /* 0 = not set up, 1 = ready (s_jctx_fls may still be OUT_OF_INDEXES) */
++static void WINAPI jctx_tls_exit(void* p)
++{
++    if (p) jctx_pool_push((spurs_job_ctx_slot*)p, 1);
++}
++static BOOL CALLBACK jctx_fls_init(PINIT_ONCE once, void* param, void** ctx)
++{
++    (void)once; (void)param; (void)ctx;
++    s_jctx_fls = FlsAlloc(jctx_tls_exit);
++    return TRUE;
++}
++static int jctx_tls_ready(void)
++{
++    if (!s_jctx_fls_state) {
++        static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++        InitOnceExecuteOnce(&once, jctx_fls_init, NULL, NULL);
++        InterlockedExchange(&s_jctx_fls_state, 1);
++    }
++    return s_jctx_fls != FLS_OUT_OF_INDEXES;
++}
++static spurs_job_ctx_slot* jctx_tls_get(void) { return (spurs_job_ctx_slot*)FlsGetValue(s_jctx_fls); }
++static void jctx_tls_set(spurs_job_ctx_slot* s) { FlsSetValue(s_jctx_fls, s); }
++#else
++static pthread_key_t  s_jctx_key;
++static pthread_once_t s_jctx_key_once = PTHREAD_ONCE_INIT;
++static int            s_jctx_key_ok;
++static void jctx_tls_exit(void* p)
++{
++    if (p) jctx_pool_push((spurs_job_ctx_slot*)p, 1);
++}
++static void jctx_key_init(void) { s_jctx_key_ok = pthread_key_create(&s_jctx_key, jctx_tls_exit) == 0; }
++static int jctx_tls_ready(void)
++{
++    pthread_once(&s_jctx_key_once, jctx_key_init);
++    return s_jctx_key_ok;
++}
++static spurs_job_ctx_slot* jctx_tls_get(void) { return (spurs_job_ctx_slot*)pthread_getspecific(s_jctx_key); }
++static void jctx_tls_set(spurs_job_ctx_slot* s) { pthread_setspecific(s_jctx_key, s); }
++#endif
++
 +static spurs_job_ctx_slot* jctx_acquire(void)
 +{
++    spurs_job_ctx_slot* s;
++    if (jctx_tls_on() && jctx_tls_ready() && (s = jctx_tls_get()) != 0) {
++        jctx_tls_set(0);   /* taken: a nested job on this thread goes to the pool */
++        return s;
++    }
 +    SPU_CH_LOCK(&s_jctx_lock);
-+    spurs_job_ctx_slot* s = s_jctx_free;
++    s = s_jctx_free;
 +    if (s) s_jctx_free = s->next;
 +    SPU_CH_UNLOCK(&s_jctx_lock);
 +    if (s) return s;
@@ -26494,10 +27434,165 @@
 +
 +static void jctx_release(spurs_job_ctx_slot* s)
 +{
-+    SPU_CH_LOCK(&s_jctx_lock);
-+    s->next = s_jctx_free;
-+    s_jctx_free = s;
-+    SPU_CH_UNLOCK(&s_jctx_lock);
++    if (jctx_tls_on() && jctx_tls_ready() && !jctx_tls_get()) {
++        jctx_tls_set(s);
++        return;
++    }
++    jctx_pool_push(s, 0);
++}
++
++/* ---- fused binary copy + exact compare (SPU_FP_FUSED, spu_workload.c) ----
++ * Copies n bytes src -> dst and returns 1 when the bytes it copied equal ref[0, n). One pass: each vector is
++ * loaded from the guest once, stored to LS, XORed with the clean copy and ORed into an accumulator, so the
++ * verdict is about exactly the bytes the job will run (a guest write racing the copy cannot slip between a
++ * check and the copy). Measured on a 5800X for a 30 KB binary: copy alone ~0.44 us, this ~0.70 us (SSE2)
++ * / ~0.68 us (AVX2, lower average), memcpy + memcmp ~0.92 us, the old fast hash + memcpy ~1.16 us.
++ * SPU_FP_AVX2=0 keeps the SSE2 loop on an AVX2 machine. */
++static int spurs_job_copy_compare_tail(uint8_t* d, const uint8_t* s, const uint8_t* r, size_t i, size_t n)
++{
++    unsigned t = 0;
++    for (; i < n; i++) { const uint8_t b = s[i]; d[i] = b; t |= (unsigned)(b ^ r[i]); }
++    return t == 0;
++}
++
++#if defined(__x86_64__) || defined(_M_X64)
++static int spurs_job_copy_compare_sse2(uint8_t* d, const uint8_t* s, const uint8_t* r, size_t n)
++{
++    __m128i acc = _mm_setzero_si128();
++    size_t i = 0;
++    for (; i + 64 <= n; i += 64) {
++        __m128i a = _mm_loadu_si128((const __m128i*)(s + i));
++        __m128i b = _mm_loadu_si128((const __m128i*)(s + i + 16));
++        __m128i c = _mm_loadu_si128((const __m128i*)(s + i + 32));
++        __m128i e = _mm_loadu_si128((const __m128i*)(s + i + 48));
++        _mm_storeu_si128((__m128i*)(d + i), a);
++        _mm_storeu_si128((__m128i*)(d + i + 16), b);
++        _mm_storeu_si128((__m128i*)(d + i + 32), c);
++        _mm_storeu_si128((__m128i*)(d + i + 48), e);
++        a = _mm_xor_si128(a, _mm_loadu_si128((const __m128i*)(r + i)));
++        b = _mm_xor_si128(b, _mm_loadu_si128((const __m128i*)(r + i + 16)));
++        c = _mm_xor_si128(c, _mm_loadu_si128((const __m128i*)(r + i + 32)));
++        e = _mm_xor_si128(e, _mm_loadu_si128((const __m128i*)(r + i + 48)));
++        acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, e)));
++    }
++    for (; i + 16 <= n; i += 16) {
++        const __m128i a = _mm_loadu_si128((const __m128i*)(s + i));
++        _mm_storeu_si128((__m128i*)(d + i), a);
++        acc = _mm_or_si128(acc, _mm_xor_si128(a, _mm_loadu_si128((const __m128i*)(r + i))));
++    }
++    const int tail_eq = spurs_job_copy_compare_tail(d, s, r, i, n);   /* always: it finishes the copy */
++#if defined(__SSE4_1__)
++    return _mm_testz_si128(acc, acc) && tail_eq;
++#else
++    return _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) == 0xFFFF && tail_eq;
++#endif
++}
++#endif
++
++#if defined(SPURS_JOB_CMP_AVX2)
++__attribute__((target("avx2")))
++static int spurs_job_copy_compare_avx2(uint8_t* d, const uint8_t* s, const uint8_t* r, size_t n)
++{
++    __m256i acc = _mm256_setzero_si256();
++    size_t i = 0;
++    for (; i + 128 <= n; i += 128) {
++        __m256i a = _mm256_loadu_si256((const __m256i*)(s + i));
++        __m256i b = _mm256_loadu_si256((const __m256i*)(s + i + 32));
++        __m256i c = _mm256_loadu_si256((const __m256i*)(s + i + 64));
++        __m256i e = _mm256_loadu_si256((const __m256i*)(s + i + 96));
++        _mm256_storeu_si256((__m256i*)(d + i), a);
++        _mm256_storeu_si256((__m256i*)(d + i + 32), b);
++        _mm256_storeu_si256((__m256i*)(d + i + 64), c);
++        _mm256_storeu_si256((__m256i*)(d + i + 96), e);
++        a = _mm256_xor_si256(a, _mm256_loadu_si256((const __m256i*)(r + i)));
++        b = _mm256_xor_si256(b, _mm256_loadu_si256((const __m256i*)(r + i + 32)));
++        c = _mm256_xor_si256(c, _mm256_loadu_si256((const __m256i*)(r + i + 64)));
++        e = _mm256_xor_si256(e, _mm256_loadu_si256((const __m256i*)(r + i + 96)));
++        acc = _mm256_or_si256(acc, _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, e)));
++    }
++    for (; i + 32 <= n; i += 32) {
++        const __m256i a = _mm256_loadu_si256((const __m256i*)(s + i));
++        _mm256_storeu_si256((__m256i*)(d + i), a);
++        acc = _mm256_or_si256(acc, _mm256_xor_si256(a, _mm256_loadu_si256((const __m256i*)(r + i))));
++    }
++    const int z = _mm256_testz_si256(acc, acc);
++    _mm256_zeroupper();
++    const int tail_eq = spurs_job_copy_compare_tail(d, s, r, i, n);   /* always: it finishes the copy */
++    return z && tail_eq;
++}
++
++/* AVX2 usable: CPUID.7.EBX[5], and the OS saves YMM state (OSXSAVE + XCR0 bits 1-2). */
++static int spurs_job_cpu_avx2(void)
++{
++    unsigned a, b, c, d;
++#if defined(_MSC_VER)
++    int r[4];
++    __cpuid(r, 0);
++    if (r[0] < 7) return 0;
++    __cpuid(r, 1);
++    c = (unsigned)r[2];
++#else
++    if (!__get_cpuid(0, &a, &b, &c, &d) || a < 7) return 0;
++    __get_cpuid(1, &a, &b, &c, &d);
++#endif
++    if ((c & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) return 0;   /* OSXSAVE, AVX */
++    __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
++    if ((a & 6u) != 6u) return 0;
++#if defined(_MSC_VER)
++    __cpuidex(r, 7, 0);
++    b = (unsigned)r[1];
++#else
++    __cpuid_count(7, 0, a, b, c, d);
++#endif
++    return (b >> 5) & 1u;
++}
++#endif
++
++int spurs_job_copy_compare(uint8_t* dst, const uint8_t* src, const uint8_t* ref, size_t n)
++{
++#if defined(SPURS_JOB_CMP_AVX2)
++    static int s_avx2 = -1;   /* benign race: every thread computes the same value */
++    if (s_avx2 < 0) {
++        const char* e = getenv("SPU_FP_AVX2");
++        s_avx2 = (e && *e == '0') ? 0 : spurs_job_cpu_avx2();
++    }
++    if (s_avx2) return spurs_job_copy_compare_avx2(dst, src, ref, n);
++#endif
++#if defined(__x86_64__) || defined(_M_X64)
++    return spurs_job_copy_compare_sse2(dst, src, ref, n);
++#elif defined(SPURS_JOB_CMP_NEON)
++    uint8x16_t acc = vdupq_n_u8(0);
++    size_t i = 0;
++    for (; i + 64 <= n; i += 64) {
++        uint8x16_t a = vld1q_u8(src + i), b = vld1q_u8(src + i + 16);
++        uint8x16_t c = vld1q_u8(src + i + 32), e = vld1q_u8(src + i + 48);
++        vst1q_u8(dst + i, a); vst1q_u8(dst + i + 16, b);
++        vst1q_u8(dst + i + 32, c); vst1q_u8(dst + i + 48, e);
++        a = veorq_u8(a, vld1q_u8(ref + i));      b = veorq_u8(b, vld1q_u8(ref + i + 16));
++        c = veorq_u8(c, vld1q_u8(ref + i + 32)); e = veorq_u8(e, vld1q_u8(ref + i + 48));
++        acc = vorrq_u8(acc, vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, e)));
++    }
++    for (; i + 16 <= n; i += 16) {
++        const uint8x16_t a = vld1q_u8(src + i);
++        vst1q_u8(dst + i, a);
++        acc = vorrq_u8(acc, veorq_u8(a, vld1q_u8(ref + i)));
++    }
++    const uint64_t z = vget_lane_u64(vreinterpret_u64_u8(vorr_u8(vget_low_u8(acc), vget_high_u8(acc))), 0);
++    const int tail_eq = spurs_job_copy_compare_tail(dst, src, ref, i, n);   /* always: it finishes the copy */
++    return z == 0 && tail_eq;
++#else
++    uint64_t acc = 0;
++    size_t i = 0;
++    for (; i + 8 <= n; i += 8) {
++        uint64_t a, b;
++        memcpy(&a, src + i, 8);
++        memcpy(dst + i, &a, 8);
++        memcpy(&b, ref + i, 8);
++        acc |= a ^ b;
++    }
++    const int tail_eq = spurs_job_copy_compare_tail(dst, src, ref, i, n);   /* always: it finishes the copy */
++    return acc == 0 && tail_eq;
++#endif
 +}
 +
 +/* spu_context_init without touching ls_store: the caller decides how much of
@@ -26517,7 +27612,17 @@
  int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                        uint32_t job_ea, uint32_t job_desc_size)
  {
-@@ -179,8 +298,29 @@
+-    if (!entry || !job_ea) return -1;
++    /* entry == NULL: spu_workload_dispatch_job left this thread an identification to finish on the copied
++     * binary (SPU_FP_FUSED, see spu_workload_job_ident_begin); without one there is nothing to run. */
++    const uint8_t* expect = 0;
++    uint32_t expect_size = 0;
++    if (!job_ea) return -1;
++    if (!entry && !spu_workload_job_ident_begin(&expect, &expect_size)) return -1;
+ 
+     /* ---- descriptor ---------------------------------------------------- */
+     uint32_t ea_bin   = (uint32_t)(g64(job_ea + JH_EA_BINARY) & ~1ull);
+@@ -179,11 +564,47 @@
          return -1;
      }
  
@@ -26548,8 +27653,27 @@
 +    uint8_t* const ls = c->ls;
  
      /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
-     memcpy(ls, vm_base + ea_bin, size_bin);
-@@ -208,6 +348,29 @@
+-    memcpy(ls, vm_base + ea_bin, size_bin);
++    if (entry) {
++        memcpy(ls, vm_base + ea_bin, size_bin);
++    } else {
++        /* Fused identification: copy while comparing with the clean copy of the expected program, then let
++         * spu_workload.c name the program from what is now in LS. A miss is reported there. */
++        int cmp = -1;   /* -1 not compared, 0 differs, 1 equal */
++        if (expect && expect_size == size_bin)
++            cmp = spurs_job_copy_compare(ls, vm_base + ea_bin, expect, size_bin);
++        else
++            memcpy(ls, vm_base + ea_bin, size_bin);
++        entry = spu_workload_job_resolve(ls, size_bin, cmp, &image_id);
++        if (!entry) {
++            jctx_release(slot);   /* nothing ran: no MFC or coherency state to undo */
++            return SPU_RUN_SPURS_JOB_MISS;
++        }
++    }
+ 
+     /* ---- regions, following _cellSpursCheckJob's own arithmetic --------- */
+     uint32_t p         = ALIGN1024(size_bin);
+@@ -208,6 +629,29 @@
      uint32_t stack_top = p + ss_size;
      p += ss_size;
  
@@ -26579,7 +27703,7 @@
      /* ---- cache-hinted read-only inputs ---------------------------------- */
      uint32_t dma_base   = job_ea + JH_SIZE;          /* input list ... */
      uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
-@@ -231,10 +394,50 @@
+@@ -231,10 +675,50 @@
          uint32_t eal = (uint32_t)e;
          if (!sz || !eal) continue;
          if (!io_ls || io_cur + sz > SPU_LS_SIZE) break;
@@ -26630,7 +27754,7 @@
  
      /* ---- context + descriptor, parked above the job's memory region ------
       * jm2 keeps these in its own bss (outside job memory); we load the job at
-@@ -270,9 +473,18 @@
+@@ -270,9 +754,18 @@
      if (jm_iface) {
          memset(ls + 0x170, 0, 0x10);
          memset(ls + 0x1C0, 0, 0x10);
@@ -26649,7 +27773,7 @@
      }
      ls32(ls, ctx_ls + JC_SIZE_JOB_DESC,
           ((dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28) | jm_iface);
-@@ -298,7 +510,7 @@
+@@ -298,7 +791,7 @@
       * its DMA and atomic EAs from these words, so when a job spins on a
       * lock-line address that is not backed, this is what to read first. */
      { static int _d = 0;
@@ -26658,7 +27782,7 @@
            fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
            for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
                if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
-@@ -309,7 +521,7 @@
+@@ -309,7 +802,7 @@
             * data (past JH_SIZE) and dump what they point at. The job reads its
             * parameters from there, so a wild DMA/atomic address usually
             * originates in one of these blocks. */
@@ -26667,7 +27791,7 @@
                for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
                    uint32_t v = g32(job_ea + o);
                    if (v < 0x10000u || v >= 0xD0000000u) continue;
-@@ -328,7 +540,7 @@
+@@ -328,7 +821,7 @@
       * The header's input-DMA-list/io fields are legitimately zero for it. Dump
       * the user data + that command block so the bail path is attributable. */
      uint32_t dump_cmd = 0;
@@ -26676,7 +27800,7 @@
          uint64_t ud  = g64(job_ea + JH_SIZE);        /* desc+0x30 */
          uint32_t cmd = (uint32_t)ud;                 /* low word = EA */
          fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
-@@ -363,10 +575,8 @@
+@@ -363,10 +856,8 @@
      }
  
      /* ---- enter the job -------------------------------------------------- */
@@ -26689,7 +27813,7 @@
      /* SPU stack grows down. A function saves its link register in its
       * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
       * above $sp. The cache buffers start right at stack_top: with $sp at
-@@ -374,18 +584,18 @@
+@@ -374,18 +865,18 @@
       * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
       * got width = height = 0). Leave the caller's 32-byte frame inside the
       * stack. */
@@ -26713,7 +27837,7 @@
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -393,7 +603,17 @@
+@@ -393,7 +884,17 @@
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -26732,7 +27856,7 @@
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -401,29 +621,38 @@
+@@ -401,29 +902,38 @@
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -26779,7 +27903,7 @@
      g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
      { uint32_t _cb = g32(job_ea + 0x4C);
        g_spurs_job_cmd = _cb ? (g32(_cb) >> 16) : 0; }
-@@ -433,9 +662,9 @@
+@@ -433,9 +943,9 @@
            fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
                    job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
  
@@ -26791,7 +27915,7 @@
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -450,9 +679,11 @@
+@@ -450,9 +960,11 @@
          fflush(stderr);
      }
  
@@ -26886,23 +28010,362 @@
      enum { SLOTS = 8 };
      static struct { const uint8_t* image; size_t n; uint64_t content, fp; } s_fp[SLOTS];
      static unsigned s_next;
-@@ -1478,6 +1539,12 @@
+@@ -1478,17 +1539,37 @@
  }
  #endif
  
-+/* The fingerprint dispatch will use for this job binary (cached; cellSpurs.c classifies jobs with it). */
+-int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+-                              uint32_t job_ea, uint32_t job_desc_size)
++/* The fingerprint dispatch will use for this job binary (cached; cellSpurs.c classifies jobs with it).
++ * It also leaves the result for this thread's next spu_workload_dispatch_job of the same image: cellSpurs.c
++ * hashes a job's binary BEFORE taking its SPU number (jc_run_one_job_pre, jl_work), so the ~1.2 us hash of a
++ * 30 KB binary no longer runs while the number is held (the numbers are the Lab's bottleneck, NOTES 56).
++ * Used once, by the very next dispatch on this thread; SPU_FP_PREHASH=0 turns it off. */
++static SPU_FP_TLS struct { const uint8_t* image; uint32_t n; uint64_t fp; } t_fp_pre;
 +uint64_t spu_workload_job_fingerprint(const uint8_t* image, uint32_t image_size)
 +{
++    if (!image || !image_size) return 0;
++    const uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
++    t_fp_pre.image = image; t_fp_pre.n = image_size; t_fp_pre.fp = fp;
++    return fp;
++}
++/* Same fingerprint without leaving it for the next dispatch: for stall dumps, which may run on a job thread
++ * (spu_halt) between its hash and a later, unrelated dispatch. */
++uint64_t spu_workload_job_fingerprint_peek(const uint8_t* image, uint32_t image_size)
+ {
+-    if (!image || image_size == 0) return 0;
 +    return (image && image_size) ? spu_workload_fingerprint_cached(image, image_size) : 0;
 +}
++static int spu_fp_fused_on(void);
++int spu_workload_prehash_on(void)
++{
++    static int on = -1;   /* off with the fused copy+compare (A1): the dispatch no longer hashes, nothing to move */
++    if (on < 0) { const char* e = getenv("SPU_FP_PREHASH"); on = !(e && e[0] == '0') && !spu_fp_fused_on(); }
++    return on;
++}
+ 
+-    uint64_t fp = spu_workload_fingerprint_cached(image, image_size);
+-    spu_lifted_entry_fn fn = NULL;
+-    int image_id = 0;
+-    for (unsigned i = 0; i < s_registry_count; i++)
+-        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
+-    if (!fn) {
++/* A SPURS job binary with no registered lifted entry: say so (capped) and, with SPU_DUMP_MISS, write the
++ * bytes out. `bytes` is the guest image on the hash path and the job's LS copy on the fused path. */
++static void spu_workload_job_miss(uint64_t fp, const uint8_t* bytes, uint32_t image_size, uint32_t job_ea)
++{
+         /* Capped: an unlifted job a title dispatches every frame (Tornado
+          * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,
+          * and the logging itself distorts guest timing. */
+@@ -1515,12 +1596,272 @@
+                            _dir, (unsigned long long)fp, image_size);
+                   FILE* _f = fopen(_path, "wb");
+                   if (_f) {
+-                      fwrite(image, 1, image_size, _f);
++                      fwrite(bytes, 1, image_size, _f);
+                       fclose(_f);
+                       fprintf(stderr, "[spurs-job] dumped -> %s\n", _path);
+                   }
+               }
+           } }
++}
 +
- int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
-                               uint32_t job_ea, uint32_t job_desc_size)
- {
-@@ -1541,18 +1608,39 @@
++/* ---- fused job identification (SPU_FP_FUSED) ------------------------------
++ * The old path hashed every job binary (fingerprint_cached: an 8-lane fast hash over 30-55 KB, ~1.2 us for
++ * 314DE) and then copied it into LS -- two passes over the same bytes, ~18% of the job threads' time in the
++ * Lab. Now a registered program keeps an immutable CLEAN COPY of its bytes, captured the first time it is
++ * identified by its fingerprint (and only after the FNV of those exact bytes equals the registered one).
++ * Dispatch picks the clean copy the binary should be -- from a per-thread memo of (binary address, size) ->
++ * up to two programs (314DE and C7BD are one 30,496-byte program apart from bytes 0-1, so both are kept),
++ * else from the clean copies of that size whose first 16 bytes match -- and spu_run_spurs_job copies the
++ * binary into LS and compares it with that copy in the same pass (spurs_job_copy_compare). Equal: that
++ * program runs, no hash at all. Different: spu_workload_job_resolve tries the other candidate and the other
++ * clean copies against the (hot) LS bytes, and only then hashes the LS copy and looks it up, so what is
++ * identified is exactly what runs. A full byte compare is stricter than the 64-bit hash it replaces.
++ * A binary with no clean copy of its size yet is fingerprinted from guest memory first, as before, so a
++ * dispatch MISS is still decided (and reported, and dumped) without staging anything.
++ * SPU_FP_FUSED=0: the old path (hash, look up, then spu_run_spurs_job with the entry).
++ * SPU_FP_VERIFY=1: for every compare-identified job also compute the old fingerprint of the guest binary,
++ * count mismatches and print the count every 10000 jobs (and the first 8 mismatches). */
++static int spu_fp_fused_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("SPU_FP_FUSED"); on = !(e && *e == '0'); }
++    return on;
++}
++static int spu_fp_verify_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("SPU_FP_VERIFY"); on = (e && *e && *e != '0') ? 1 : 0; }
++    return on;
++}
++
++typedef struct { uint32_t n; uint64_t fp; const uint8_t* bytes; } spu_clean_img;
++static _Atomic(spu_clean_img*) s_clean[SPU_WORKLOAD_MAX];   /* by registry index; set once, never freed */
++
++static const spu_clean_img* spu_clean_get(int idx, uint32_t n)
++{
++    if (idx < 0 || idx >= SPU_WORKLOAD_MAX) return NULL;
++    const spu_clean_img* c = atomic_load_explicit(&s_clean[idx], memory_order_acquire);
++    return (c && c->n == n) ? c : NULL;
++}
++/* Keep `bytes` as registry entry idx's clean copy unless it has one. `verified`: the caller computed
++ * spu_workload_fingerprint(bytes) == the entry's fp itself; otherwise it is checked here (once per
++ * program), since a clean copy is trusted from then on. Masked entries vary by design and get none. */
++static void spu_clean_publish(int idx, const uint8_t* bytes, uint32_t n, int verified)
++{
++    if (idx < 0 || (unsigned)idx >= s_registry_count || !n || n > SPU_LS_SIZE) return;
++    if (atomic_load_explicit(&s_clean[idx], memory_order_acquire) || s_registry[idx].var_len) return;
++    if (!verified && spu_workload_fingerprint(bytes, n) != s_registry[idx].fp) return;
++    spu_clean_img* c = (spu_clean_img*)malloc(sizeof *c + n + 63);
++    if (!c) return;
++    uint8_t* b = (uint8_t*)(((uintptr_t)(c + 1) + 63) & ~(uintptr_t)63);
++    memcpy(b, bytes, n);
++    c->n = n; c->fp = s_registry[idx].fp; c->bytes = b;
++    spu_clean_img* none = NULL;
++    if (!atomic_compare_exchange_strong_explicit(&s_clean[idx], &none, c,
++                                                 memory_order_acq_rel, memory_order_acquire))
++        free(c);   /* another thread published the same program first */
++}
++static int spu_clean_head_eq(const spu_clean_img* c, const uint8_t* p, uint32_t n)
++{
++    return c && memcmp(c->bytes, p, n < 16u ? n : 16u) == 0;
++}
++static int spu_registry_index(uint64_t fp)
++{
++    for (unsigned i = 0; i < s_registry_count; i++)
++        if (s_registry[i].fp == fp) return (int)i;
++    return -1;
++}
++
++/* Per thread: (binary address, size) -> the last two programs found there, most recent first. */
++enum { SPU_JMEMO_SLOTS = 8 };
++static SPU_FP_TLS struct { const uint8_t* image; uint32_t n; int16_t cand[2]; } t_jmemo[SPU_JMEMO_SLOTS];
++static SPU_FP_TLS unsigned t_jmemo_next;   /* cand: registry index + 1, 0 = none */
++static int spu_jmemo_find(const uint8_t* image, uint32_t n)
++{
++    for (int i = 0; i < SPU_JMEMO_SLOTS; i++)
++        if (t_jmemo[i].image == image && t_jmemo[i].n == n) return i;
++    return -1;
++}
++static void spu_jmemo_note(const uint8_t* image, uint32_t n, int idx)
++{
++    const int16_t v = (int16_t)(idx + 1);
++    int s = spu_jmemo_find(image, n);
++    if (s < 0) {
++        s = (int)(t_jmemo_next++ % SPU_JMEMO_SLOTS);
++        t_jmemo[s].image = image; t_jmemo[s].n = n; t_jmemo[s].cand[0] = v; t_jmemo[s].cand[1] = 0;
++        return;
++    }
++    if (t_jmemo[s].cand[0] == v) return;
++    t_jmemo[s].cand[1] = t_jmemo[s].cand[0];
++    t_jmemo[s].cand[0] = v;
++}
++
++typedef struct {
++    const uint8_t* image;     /* the guest binary: memo key, SPU_FP_VERIFY */
++    uint32_t       n, job_ea;
++    int            cand[2];   /* registry indexes with a clean copy of n bytes, -1 = none */
++    int            expect;    /* the candidate the copy compares against, -1 = none */
++    int            hint;      /* no candidate: the registry index the guest fingerprint named */
++    int            pending;   /* dispatch -> spu_workload_job_ident_begin */
++    int            resolved, idx, image_id, verbose;
++    uint64_t       fp;
++} spu_job_ident;
++static SPU_FP_TLS spu_job_ident* t_job_ident;
++
++/* Choose what the copy compares against. 0: a MISS, already reported (nothing to stage). */
++static int spu_job_ident_prepare(spu_job_ident* st, const uint8_t* image, uint32_t n, uint32_t job_ea)
++{
++    memset(st, 0, sizeof *st);
++    st->image = image; st->n = n; st->job_ea = job_ea;
++    st->cand[0] = st->cand[1] = st->expect = st->hint = st->idx = -1;
++    int k = 0;
++    const int m = spu_jmemo_find(image, n);
++    if (m >= 0)
++        for (int j = 0; j < 2; j++) {
++            const int i = t_jmemo[m].cand[j] - 1;
++            if (i >= 0 && spu_clean_get(i, n)) st->cand[k++] = i;
++        }
++    /* Of the two, compare against the one whose first bytes the guest binary has (C7BD vs 314DE). */
++    for (int j = 0; j < k; j++)
++        if (spu_clean_head_eq(spu_clean_get(st->cand[j], n), image, n)) { st->expect = st->cand[j]; break; }
++    if (st->expect < 0) {   /* not remembered here: any program of this size with that head */
++        const unsigned cnt = s_registry_count;
++        for (unsigned i = 0; i < cnt; i++) {
++            if ((int)i == st->cand[0] || (int)i == st->cand[1]) continue;
++            if (spu_clean_head_eq(spu_clean_get((int)i, n), image, n)) {
++                st->cand[k < 2 ? k++ : 1] = (int)i;
++                st->expect = (int)i;
++                break;
++            }
++        }
++    }
++    if (k) { st->pending = 1; return 1; }
++    /* No clean copy of this size and head yet: the program's first sighting, or one never registered. */
++    const uint64_t fp = spu_workload_fingerprint_cached(image, n);
++    const int i = spu_registry_index(fp);
++    if (i < 0) { spu_workload_job_miss(fp, image, n, job_ea); return 0; }
++    st->hint = i; st->fp = fp; st->pending = 1;
++    return 1;
++}
++
++int spu_workload_job_ident_begin(const uint8_t** expect, uint32_t* expect_size)
++{
++    spu_job_ident* st = t_job_ident;
++    if (expect) *expect = NULL;
++    if (expect_size) *expect_size = 0;
++    if (!st || !st->pending) return 0;
++    st->pending = 0;   /* one runner per identification */
++    const spu_clean_img* c = spu_clean_get(st->expect, st->n);
++    if (c) {
++        if (expect) *expect = c->bytes;
++        if (expect_size) *expect_size = c->n;
++    }
++    return 1;
++}
++
++static void spu_job_verify(const spu_job_ident* st, const uint8_t* ls, uint32_t size, int idx)
++{
++    static _Atomic unsigned long long n_chk, n_bad, n_bad_ls;
++    const uint64_t want = s_registry[idx].fp;
++    const uint64_t old = spu_workload_fingerprint_cached(st->image, st->n);   /* what the old path hashed */
++    const unsigned long long k = atomic_fetch_add_explicit(&n_chk, 1, memory_order_relaxed) + 1;
++    if (old != want) {
++        const unsigned long long b = atomic_fetch_add_explicit(&n_bad, 1, memory_order_relaxed) + 1;
++        const uint64_t fls = spu_workload_fingerprint(ls, size);   /* the bytes that will run */
++        if (fls != want) atomic_fetch_add_explicit(&n_bad_ls, 1, memory_order_relaxed);
++        if (b <= 8)
++            fprintf(stderr, "[spu_workload] SPU_FP_VERIFY mismatch: job 0x%08X matched image=%d fp=%016llX by "
++                            "compare; old fingerprint %016llX, LS fingerprint %016llX%s\n",
++                    st->job_ea, s_registry[idx].image_id, (unsigned long long)want, (unsigned long long)old,
++                    (unsigned long long)fls, fls != want ? " -- COMPARE WRONG" : " (guest changed after the copy)");
++    }
++    if (k % 10000 == 0)
++        fprintf(stderr, "[spu_workload] SPU_FP_VERIFY: %llu compares, %llu old-fingerprint mismatches "
++                        "(%llu with the LS bytes differing too)\n", k,
++                atomic_load_explicit(&n_bad, memory_order_relaxed),
++                atomic_load_explicit(&n_bad_ls, memory_order_relaxed));
++}
++
++spu_lifted_entry_fn spu_workload_job_resolve(const uint8_t* ls, uint32_t size, int cmp, int* image_id_out)
++{
++    spu_job_ident* st = t_job_ident;
++    if (image_id_out) *image_id_out = 0;
++    if (!st || !ls || !size) return NULL;
++    int idx = -1, by_cmp = 0;
++    if (cmp == 1 && st->expect >= 0) { idx = st->expect; by_cmp = 1; }
++    for (int j = 0; j < 2 && idx < 0; j++) {   /* the other candidate, against the hot LS */
++        const int i = st->cand[j];
++        if (i < 0 || (i == st->expect && cmp == 0)) continue;   /* the copy compared that one already */
++        const spu_clean_img* c = spu_clean_get(i, size);
++        if (c && memcmp(ls, c->bytes, size) == 0) { idx = i; by_cmp = 1; }
++    }
++    if (idx < 0) {   /* any other program of this size: another one now lives at this address */
++        const unsigned cnt = s_registry_count;
++        for (unsigned i = 0; i < cnt && idx < 0; i++) {
++            if ((int)i == st->cand[0] || (int)i == st->cand[1]) continue;
++            const spu_clean_img* c = spu_clean_get((int)i, size);
++            if (spu_clean_head_eq(c, ls, size) && memcmp(ls, c->bytes, size) == 0) { idx = (int)i; by_cmp = 1; }
++        }
++    }
++    if (idx < 0) {   /* hash the LS copy -- exactly what will run -- and look it up */
++        uint64_t fp;
++        if (st->hint >= 0 && !s_registry[st->hint].var_len &&
++            !atomic_load_explicit(&s_clean[st->hint], memory_order_acquire)) {
++            /* First sighting: the exact fingerprint, which also qualifies these bytes as the clean copy.
++             * Only while the entry can still take one: a masked entry never does, and an uncached FNV on
++             * every dispatch of it would cost tens of microseconds per job. */
++            fp = spu_workload_fingerprint(ls, size);
++            idx = spu_registry_index(fp);
++            if (idx >= 0) spu_clean_publish(idx, ls, size, 1);
++        } else {
++            fp = spu_workload_fingerprint_cached(ls, size);
++            idx = spu_registry_index(fp);
++            if (idx >= 0) spu_clean_publish(idx, ls, size, 0);
++        }
++        if (idx < 0) {
++            spu_workload_job_miss(fp, ls, size, st->job_ea);
++            return NULL;
++        }
++    }
++    if (by_cmp && spu_fp_verify_on()) spu_job_verify(st, ls, size, idx);
++    spu_jmemo_note(st->image, st->n, idx);
++    st->resolved = 1;
++    st->idx      = idx;
++    st->fp       = s_registry[idx].fp;
++    st->image_id = s_registry[idx].image_id;
++    st->verbose  = ps3_log_hot(&s_log_hot[3]);   /* fix 130: the HIT/RETURNED pair, capped */
++    if (st->verbose) {
++        fprintf(stderr, "[spurs-job] dispatch HIT fp=0x%016llX image=%d job=0x%08X\n",
++                (unsigned long long)st->fp, st->image_id, st->job_ea);
++        fflush(stderr);
++    }
++    if (image_id_out) *image_id_out = st->image_id;
++    return s_registry[idx].fn;
++}
++
++int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
++                              uint32_t job_ea, uint32_t job_desc_size)
++{
++    if (!image || image_size == 0) return 0;
++
++    uint64_t fp = 0;
++    spu_lifted_entry_fn fn = NULL;
++    int image_id = 0;
++    int verbose = 0;
++    const int fused = spu_fp_fused_on();
++    spu_job_ident st;
++    if (fused) {
++        /* Identified at the copy (spu_workload_job_resolve); the pre-hash memo is not consulted, only cleared. */
++        t_fp_pre.image = NULL;
++        if (!spu_job_ident_prepare(&st, image, image_size, job_ea)) return 0;   /* MISS, reported */
++    } else {
++    if (t_fp_pre.image == image && t_fp_pre.n == image_size) fp = t_fp_pre.fp;   /* hashed just before the hold */
++    else fp = spu_workload_fingerprint_cached(image, image_size);
++    t_fp_pre.image = NULL;
++    for (unsigned i = 0; i < s_registry_count; i++)
++        if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
++    if (!fn) {
++        spu_workload_job_miss(fp, image, image_size, job_ea);
+         return 0;
+     }
+     /* Two lines plus two explicit flushes PER JOB. A title running its audio
+@@ -1528,31 +1869,68 @@
+      * lock, and it starved the guest threads competing for that lock badly
+      * enough to change what the title does (see ps3_log.h). Milestones stay;
+      * the per-job pair is verbose-only. */
+-    int verbose = ps3_log_hot(&s_log_hot[3]);   /* fix 130: the pair, capped */
++    verbose = ps3_log_hot(&s_log_hot[3]);   /* fix 130: the pair, capped */
+     if (verbose) {
+         fprintf(stderr, "[spurs-job] dispatch HIT fp=0x%016llX image=%d job=0x%08X\n",
+                 (unsigned long long)fp, image_id, job_ea);
+         fflush(stderr);
+     }
++    }
+     /* SPU_JOBPROF=<secs>: host time spent per job image, printed every <secs>.
+      * Jobs run synchronously on the pushing thread, so this is frame time. */
+     static int s_prof = -1;
+     if (s_prof < 0) { const char* e = getenv("SPU_JOBPROF"); s_prof = e ? atoi(e) : 0; }
      struct timespec t0, t1;
      if (s_prof) timespec_get(&t0, TIME_UTC);
-     int rc = spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
+-    int rc = spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
++    int rc;
++    if (fused) {
++        /* A job may dispatch another job on this thread: the inner dispatch saves and restores this. */
++        spu_job_ident* const prev = t_job_ident;
++        t_job_ident = &st;
++        rc = spu_run_spurs_job(NULL, 0, job_ea, job_desc_size);
++        t_job_ident = prev;
++        if (rc == SPU_RUN_SPURS_JOB_MISS) return 0;   /* reported by spu_workload_job_resolve */
++        /* Not resolved: the runner could not stage the job (bad size, no context) and said so; like the
++         * hash path, a binary that was found counts as dispatched. */
++        fp = st.resolved ? st.fp : (st.hint >= 0 ? s_registry[st.hint].fp : 0);
++        image_id = st.resolved ? st.image_id : 0;
++        verbose = st.resolved ? st.verbose : 0;
++    } else {
++        rc = spu_run_spurs_job(fn, image_id, job_ea, job_desc_size);
++    }
 +    { static int bi, fi; static uint64_t bns; static unsigned long long bfp;
 +      if (ps3_burn_env_ns("PS3_BURN_JOB_NS", 1.0, &bi, &bns)) {
 +          if (!fi) { const char* e = getenv("PS3_BURN_JOB_FP"); bfp = e ? strtoull(e, NULL, 16) : 0; fi = 1; }
@@ -26949,7 +28412,7 @@
              }
          }
      }
-@@ -1560,6 +1648,40 @@
+@@ -1560,6 +1938,40 @@
          fprintf(stderr, "[spurs-job] job 0x%08X RETURNED rc=%d\n", job_ea, rc);
          fflush(stderr);
      }
@@ -26989,6 +28452,40 @@
 +      } }
      return 1;
  }
+ 
+--- a/runtime/spu/spu_workload.h
++++ b/runtime/spu/spu_workload.h
+@@ -113,12 +113,30 @@
+ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+                       uint32_t job_ea, uint32_t job_desc_size);
+ 
++/* Fused job identification (SPU_FP_FUSED, default on; =0 is the old hash-then-run path).
++ * spu_workload_dispatch_job no longer hashes the job binary before every run. It leaves this thread an
++ * identification and calls spu_run_spurs_job with entry == NULL; the runner then
++ *   - takes the expected program's clean copy (spu_workload_job_ident_begin: 1 when an identification is
++ *     pending, *expect = the clean bytes or NULL, *expect_size = their length),
++ *   - copies the binary into LS comparing it with that copy in the same pass (spurs_job_copy_compare), and
++ *   - asks spu_workload_job_resolve which registered program the LS bytes are: `cmp` is 1 when they equal
++ *     *expect, 0 when they differ, -1 when no comparison ran. It returns the lifted entry and image id, or
++ *     NULL after reporting a dispatch MISS, in which case spu_run_spurs_job returns SPU_RUN_SPURS_JOB_MISS
++ *     without running anything. */
++#define SPU_RUN_SPURS_JOB_MISS (-2)
++int spu_workload_job_ident_begin(const uint8_t** expect, uint32_t* expect_size);
++spu_lifted_entry_fn spu_workload_job_resolve(const uint8_t* ls, uint32_t size, int cmp,
++                                             int* image_id_out);
++/* Copy n bytes src -> dst; 1 when the copied bytes equal ref[0, n) (exact, one pass). spurs_job.c. */
++int spurs_job_copy_compare(uint8_t* dst, const uint8_t* src, const uint8_t* ref, size_t n);
++
+ /* Fingerprint `image`, look up its lifted entry, and run it as a SPURS jobchain
+  * job via spu_run_spurs_job. Runs SYNCHRONOUSLY on the caller's thread: a job
+  * is not persistent (it runs to completion and returns to the manager), and a
+  * chain's jobs are ordered by its own NEXT/CALL/RET commands, so the jobchain
+  * thread is the right place to run them. Returns 1 if a lifted image matched
+- * and ran, 0 if none is registered for this binary. */
++ * and ran, 0 if none is registered for this binary. With SPU_FP_FUSED (the
++ * default) the binary is identified while it is copied into LS, see above. */
+ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+                               uint32_t job_ea, uint32_t job_desc_size);
  
 --- a/runtime/syscalls/lv2_register.c
 +++ b/runtime/syscalls/lv2_register.c

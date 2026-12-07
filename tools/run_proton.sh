@@ -52,6 +52,10 @@ export GCM_PARK_GRACE_MS=${GCM_PARK_GRACE_MS:-2000}
 # the next frame already queued. Play-tested on the TV 2026-12-06 (title to QuarantineRoom, mostly 55-60 fps).
 export GCM_FLIP_VSYNC_IMMEDIATE=${GCM_FLIP_VSYNC_IMMEDIATE:-1}
 export GCM_FIFO_CATCHUP_BYTES=${GCM_FIFO_CATCHUP_BYTES:-0x1000000}
+# PS3_USLEEP_SPIN_US=0: guest usleeps sleep (Wine NtDelayExecution) instead of spinning on SwitchToThread. The main
+# thread's usleep(30) waits for the Graphics chains spun a whole core, taken from the SPU job threads: +2 fps in the
+# Lab (docs/NOTES.md 56). PS3_USLEEP_SPIN_US=200 = the old default.
+export PS3_USLEEP_SPIN_US=${PS3_USLEEP_SPIN_US:-0}
 # Picture (docs/NOTES.md 55), passed as VAR=value: LD_RES_SCALE=1.5|2|3|4 renders at 1920x1080 / 2560x1440 / 3840x2160 /
 # 5120x2880 inside (any quarter step from 1 to 4); PS3_AA=smaa|fxaa adds anti-aliasing at that size before the window
 # copy; PS3_SHARPEN, PS3_VIBRANCE, PS3_CONTRAST, PS3_LUT_PRESET / PS3_LUT / PS3_LUT_STRENGTH, PS3_VIGNETTE, PS3_GRAIN,
