@@ -937,6 +937,25 @@ came from the DS checkout's .venv.
       elimination in the SPU lifter), and then the render thread (20.7 ms/frame) needs ~5 ms of trims plus a deferred
       D3D12 recording thread. Heavier rooms will stay below 60 for now.
 
+58. **Ticketed SPU sharing + deferred D3D12 recorder: Lab ~40.4 -> ~46.5 fps (2026-12-07, headless).**
+    - Share mode (SPURS_RSX_SHARE=2, now the default): the audit in 57 showed sharing was unsafe because two sharers of
+      one SPU number could allocate from the ring out of command order. Now each (pool, number, class) has a ticket
+      (spurs_job.c): taken together with the JOBLIST index claim (cellSpurs.c jl_claim), so allocation order per number
+      = command order; a sharer waits for its turn before its GETLLAR..PUTLLUC section; the ticket retires at PUTLLUC
+      (or at job end if it never allocated). Classes: 314DE/C7BD/C08013F2D6DEAD1D and 71C3/49300A6E2F989182 have
+      separate lines, so they do not block each other. Non-Windows refuses share. Knobs: SPURS_SHARE_TICKETS=0 (old
+      lock), SPURS_SHARE_STICKY/SPREAD/LISTK/JOBTHREADS, SPURS_SHARE_STATS=1 ([share-stats] every 5 s). In the Lab:
+      ticket waits 1-2% of jobs (avg 8-70 us), sections ~0.5-2.4 us, 0 re-entries / other-line / unused tickets.
+      M=2: 42.4 fps alone, M=3: 40.1 (more helper threads than the job-thread budget).
+    - LD_REC=1 (now the default; libs/video/rsx_ld_rec.h, rsx_rec_ring.h): the render thread records D3D12 calls
+      through a COM proxy of ID3D12GraphicsCommandList(1) into an SPSC ring, a recorder thread replays them on the
+      real list; sync points (waits, readbacks, Present, releases of resources named by queued packets) drain it.
+      LD_REC=0 = inline as before, LD_REC=2 = inline replay of the packets (format check), LD_REC_STATS=1.
+      Alone it is neutral (39.7: the render thread was not critical); with share mode 46.3.
+    - Both on: 46.1-47.7 fps over a 400 s Lab run, 0 stalls, 0 device errors, frames correct; New Game still runs
+      through the opening to loading. Not 60 yet: next are the render thread's per-draw costs (FIFO walker batching,
+      FP-program memo, constant-buffer dirty ranges) and the job bodies (lifter dead-store elimination).
+
 ## Next steps
 
 1. On a PC without the power problem: rebuild with the recipe above. Lift the 29 KB job (re-dump it). Then see whether
