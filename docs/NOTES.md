@@ -956,6 +956,25 @@ came from the DS checkout's .venv.
       through the opening to loading. Not 60 yet: next are the render thread's per-draw costs (FIFO walker batching,
       FP-program memo, constant-buffer dirty ranges) and the job bodies (lifter dead-store elimination).
 
+59. **Render-thread round 4: vertex decode on the recorder thread + quiet-run walker: Lab ~45.8 -> ~51 fps (2026-12-07, headless).**
+    - Delay probes at ~46.5 fps: +3 ms in the FIFO drain costs 5.7 fps (sensitivity ~1.0) while +2 us in the 314DE job,
+      +8 us in the 3F38 job and +2 ms at the flip request cost nothing: the render thread (~20 ms/frame, 94% busy) was the
+      only critical path. The recorder thread was ~70% spin, so it had room.
+    - LD_VJOB=1 (default, needs LD_REC=1): the walker snapshots the guest vertex bytes of a draw (rsx_vertex_job_build,
+      second SPSC arena in rsx_ld_rec.h, LD_VJOB_ARENA_MB) and the recorder decodes them straight into the vertex ring
+      (LDR_R_VTXJOB, rsx_vertex_job_decode = the same fetch code). Draws with inline arrays, frequency/modulo streams, a
+      vertex-cache hit or a sparse snapshot over 200% of the dense size stay synchronous. LD_VJOB=2 compares every job with
+      a synchronous decode of live memory: 8.5 M jobs, 0 mismatches. Alone 45.8 -> 49.3 fps.
+    - GCM_QUIET_LOOP=1 (tight loop over quiet plain headers), GCM_FIFO_PREFETCH=1, GCM_RUN_END_TABLE=1, LD_CONST_TRIM=1
+      (copy/compare only the vertex-program constants a program can read, const_gen skips the 8 KB compare):
+      GCM_QUIET_LOOP=2 checked 349 M headers, 0 mismatches. Alone ~+1.7 fps. Both lanes: ~51 fps. SM_RENDER_R4=0 = off.
+    - Built but measured as no gain, left OFF: LD_FP_PROBE/LD_FPA_N/LD_BIND_MEMO/LD_TEX_PREFETCH/LD_FPSAN_FAST (lane C),
+      LD_REMAP_STAMP/LD_PLAN_INIT_FAST/LD_SPARSE_PREPARE/LD_SPARSE_BLOCK (lane D), LD_IDX_PREFETCH. Not built: a
+      previous-draw get_pso memo (too many hidden inputs). LD_STATS_PSO=1 prints how often draw inputs repeat.
+    - Left on the render thread now (~19 ms): sink_end_impl 10%, get_pso 9%, gather_compact_linear + remap_build 11%,
+      FIFO walk 10%. The recorder is ~45% busy for real. Next: gather/remap on the job side (needs vertex count up front),
+      get_pso per-draw memo, lifter dead-store elimination for the jobs.
+
 ## Next steps
 
 1. On a PC without the power problem: rebuild with the recipe above. Lift the 29 KB job (re-dump it). Then see whether

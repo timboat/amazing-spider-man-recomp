@@ -47,6 +47,11 @@ if [ "${SM_RENDER_R3:-1}" != 0 ]; then
 fi
 # A self-JUMP park in the command stream is an SPU job's command-buffer hole until the job fills it. The 50 ms
 # default grace resynced past holes in the heaviest rooms (~70 ms frames) and the game stalled (docs/NOTES.md 53).
+# Render-thread round 4 (docs/NOTES.md 59): vertex decode on the recorder thread (needs LD_REC=1) and the quiet-run
+# FIFO loop + trimmed constant block. Checked in game (LD_VJOB=2, GCM_QUIET_LOOP=2): 0 mismatches. SM_RENDER_R4=0 off.
+if [ "${SM_RENDER_R4:-1}" != 0 ]; then
+  for k in LD_VJOB GCM_QUIET_LOOP GCM_FIFO_PREFETCH LD_CONST_TRIM GCM_RUN_END_TABLE; do export "$k=${!k:-1}"; done
+fi
 export GCM_PARK_GRACE_MS=${GCM_PARK_GRACE_MS:-2000}
 # Flip timing (docs/NOTES.md 52/53): flips complete when executed, and the FIFO drain stops at every flip even with
 # the next frame already queued. Play-tested on the TV 2026-12-06 (title to QuarantineRoom, mostly 55-60 fps).
