@@ -975,6 +975,17 @@ came from the DS checkout's .venv.
       FIFO walk 10%. The recorder is ~45% busy for real. Next: gather/remap on the job side (needs vertex count up front),
       get_pso per-draw memo, lifter dead-store elimination for the jobs.
 
+60. **Render-thread round 5: measured, mostly no gain; all knobs left OFF (2026-12-07).** Lab baseline ~51 fps (render
+    thread ~19 ms, still the only critical path). Pinning the render thread to a core / keeping others off its SMT
+    sibling: no change (50.7-52.6). Knobs (all default 0, each has a check mode =2, 0 mismatches in the Lab):
+    LD_PSO_PREV (previous-draw get_pso memo: matched only 3% of tries, NET LOSS 51 -> 46 fps; the 72% "same as previous
+    draw" in LD_STATS_PSO is per-input, not all-inputs-with-bytes), LD_PSO_FAST + LD_FPL_LAST (51.2 -> 51.2),
+    LD_SINK_FAST (50.5, no gain), LD_LIN_RELAX=1 (sparse gate relaxed to span <= K*n+64 when LD_VJOB defers: 52.3 / 51.8
+    vs 51.0-51.2, +0.5..1 fps; K=3/4 no better). LD_STATS_PSO / LD_LINEAR_STATS give the counters. Conclusion: the
+    per-draw CPU work is spread thin (~3000 draws/frame, ~6 us each); another 2-3 ms needs a structural change
+    (GPU-side vertex decode, fewer draws via batching consecutive same-state draws, or a second walker thread), not
+    more micro-trimming. Beware: the first run of a probe queue sometimes lands in a light 50-draw scene at 60 fps.
+
 ## Next steps
 
 1. On a PC without the power problem: rebuild with the recipe above. Lift the 29 KB job (re-dump it). Then see whether
