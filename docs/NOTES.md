@@ -1406,3 +1406,18 @@ came from the DS checkout's .venv.
    and a setup script like DS's SETUP.
 3. Remaining small HLE gaps: libgem extras, cellOskDialogSetKeyLayoutOption, cellSaveDataFixedDelete,
    cellCameraGetBufferInfoEx.
+
+68. **SPU job-list class memo + targeted wake (2026-12-09; knobs, default off).** cellSpurs.c only.
+    Profiling the Lab with the split on showed the frame is limited by total CPU (~9.9 cores busy on 8 physical),
+    not one serial segment; SPU job threads use ~124 ms/frame, and the 4-entry `cls_memo` in `jl_class_d`
+    missed ~48% of lookups (~42M re-hashes in 50 s).
+    - `SPURS_CLASS_MEMO=2`: 16-entry memo keyed on the full (eb,sb); hit rate 52% -> 99.6%.
+    - `SPURS_JL_WAKE=1`: wake exactly the helpers needed (`WakeConditionVariable`) instead of wake-all; helper
+      sleeps become 50 ms timed rechecks. (Review fixed an under-wake: count is snapshotted before queueing.)
+    - `SPURS_CLASS_CHECK=1`: on 1/256 memo hits recompute the real class, print `[memo] MISMATCH`. 0 mismatches
+      over ~1M checks incl. a 300 s soak. Slow (diagnostic only). `SPURS_SHARE_STATS` gains hit/miss counters.
+    - Lab, LD_PIPE_SPLIT=3, 5 interleaved runs per arm: off 52.5 fps / median 18.99 / p99 23.7 / 44 frames >25 ms;
+      both knobs 56.3 fps / median 17.69 / p99 22.2 / 20 frames >25 ms. Job-thread CPU 126.6 -> 112.1 ms/frame.
+    - Tried and NOT shipped: resident job binary (skip copy+compare on matching (eb,size); 49% of jobs skippable,
+      0 violations) gave only ~0.15-0.5 ms median within noise, plus 2 hangs in 15 runs; FLS->TLS likewise.
+    - Not probed: the 1.5-3 ms tail between the last SPU job finishing and the PPU leaving its lap wait.
