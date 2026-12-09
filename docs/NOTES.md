@@ -986,6 +986,418 @@ came from the DS checkout's .venv.
     (GPU-side vertex decode, fewer draws via batching consecutive same-state draws, or a second walker thread), not
     more micro-trimming. Beware: the first run of a probe queue sometimes lands in a light 50-draw scene at 60 fps.
 
+61. **LD_PIPE_SPLIT step 1: sink_end_impl split into front + back, inline (2026-12-08, in progress).** `sink_end_impl`
+    (rsx_live_draw.c) now fills a `ld_draw_pkt` at the ring accounting and calls `ld_ps_back(pk)`, which does the ring
+    copy, get_pso, constants, texture binds and the recorded draw on the same thread. Spec: render-thread work
+    (~19 ms) moves to a second in-order thread over four steps (inline split, register write-log replay, per-draw
+    arena slices, SPSC ring). The seam is just above the ring-recycle block, not at `g_rs_copy_b +=` (the recycle
+    block owns the cursors the back uses). The audit table above `ld_ps_mode` lists what the back reads outside the
+    packet, and the front-frees/back-reads hazard (vertex-cache entries, GPU arena slots) steps 3/4 must solve.
+    Knobs, compiled in only with `-DLD_PIPE_SPLIT_BUILD=1` (default 0: none of the code exists, the back is forced
+    inline, so the default build is the old code): LD_PIPE_SPLIT=0|1 (1 = packet through a 256-slot ring, still
+    inline), LD_PIPE_HASH=1 (a `[pipe-hash]` line per present: `full` hashes every record byte including host
+    pointers, `loose` leaves pointers out so it compares across runs; `pkt` hashes what the back is handed. Record
+    padding is zeroed while hashing so the ring's earlier laps cannot change the hash). Step 1 pass criterion:
+    `loose` and `pkt` per frame equal between a base build and LD_PIPE_SPLIT=1 on the same deterministic scene.
+
+62. **LD_PIPE_SPLIT step 2: write-log + replica register file, inline (2026-12-08, written, NOT yet built or run in the
+    game: the disk quota on /tmp ran out before the first Windows build).** Everything is inside `LD_PIPE_SPLIT_BUILD`
+    (now in `libs/video/rsx_pipe_split.h`, default 0). With `-DLD_PIPE_SPLIT_BUILD=1` and `LD_PIPE_SPLIT=1` the front
+    logs every FIFO header's words it applied to `g.rsx` (hooks in `ld_plain_run`, `ld_method_run_t`,
+    `rsx_live_draw_method`: `ld_ps_log_words`, then `ld_ps_flush`) into the byte ring of `rsx_pipe_log.h` (WORDS / DRAW /
+    BLIT / FENCE / PAD records, 4 MB); `sink_end_impl` only stages its packet (`g_ps_pend`, plus a vertex-program memo
+    snapshot) and the hook pushes it behind the words that ended the draw; `ld_ps_drain` (inline, after every hook)
+    replays the words into the back's own dispatcher `g_brsx` (sinks: clear and flip only; the front's clear / flip sinks
+    are NULL) and runs `ld_ps_back` on it. The back reads `LD_BR` (= `g.rsx` in the default build, `*g_ld_br` in the split
+    build) in the back-reachable functions (170 lines re-pointed by script from scratchpad/ps2/back_rsx_funcs.txt);
+    `ld_vpm_update_from(rx, start)` takes the register file. Thread-local (LD_TLS): the dispatcher's two generation
+    counters and the vpm memo (`vpm`, `g_vpk`, `g_vpk_next`, `g_vpm_*`). The front keeps its own frame counter
+    (`LD_FF` / `g_ps_front_frames`, advanced where a flip word is logged) for vertex-cache aging; the a010 repair and the
+    ring-cursor marks moved into the back (split build only). Forced off (`[pipe] ... forced off: X`) by
+    RSX_CONST_LOG, RSX_VERTEX_STATE_TRACE, movie composite, the D3D12 debug layer, LD_PLAIN_RUN_CHECK,
+    LD_RUN_CLASSIFY_CHECK, the CSV-gate knobs, RSX_A010_GEOM / RSX_A010_PROBE / a010_start_reference, LD_PSO_DBG.
+    LD_PIPE_SPLIT=2 adds: g.rsx poisoned (0xA5) while the back and the clear / flip replays run, a memcmp of front vs
+    replica at every draw (`[pipe] MISMATCH reg 0x.... front=.. back=..`, first 16), the installed vpm snapshot against a
+    recompute, the front frame counter against g_ld_frames; LD_PIPE_CHECK_N=n checks every n-th draw, LD_PIPE_TIME=1
+    times append / replay / drain with QPC. A `[pipe] frame ...` stats line every 300 presents. Walker side
+    (cellGcmSys.c): `rsx_live_draw_ps_barrier(cls)` before NV308A inline words (0), NV3089 copies (1), NV0039 copies (2);
+    the NV3089 GPU half is an ordered BLIT record (`gcm_gpu_blit` / `gcm_gpu_resolve`); the stats counters decide whether
+    step 2f (OP_GUEST_WRITE for fragment-program pages) is needed. Unit test: `libs/video/tests/test_pipe_log.c` (random
+    header streams through log + replay, inline and through a wrapping 4 KB ring, sink event order, DRAW-after-END),
+    passes with clang-20 and gcc, with and without the gate. Build: scratchpad/prof/buildsplit.sh split|base out.exe.
+    **Review fixes (2026-12-08, built and run):** `rpl_reserve` publishes the head before it reports "full" (a drain
+    that forgot to publish freed nothing and spun), and every production full wait goes through `ld_ps_make_room`,
+    which aborts loudly when a drain makes no progress; `rpl_replay_words` returns the words applied (zero-progress
+    guard, `replay_short` counter; the hooks already log only the run's returned count). The a010 repair runs on the
+    front's `g.rsx` as in the default build and reaches the replica as an ordered RPL_WRITE record (before the DRAW).
+    Check mode: the 0xA5 poison is replaced by page protection of all of `g.rsx` (page-aligned in the split build only)
+    with a vectored handler that REPORTS each back access (`[pipe] MISMATCH leak: ... g.rsx+0x.. (field) at exe+0x..`)
+    and lets it complete, so leaks are detected, not inferred; LD_PIPE_LEAK_TEST=n plants one at draw n (reported under
+    Proton). The vpm check runs `ld_vpm_compute` on the replica's words directly (bypassing the `g_vpk` memo) and the
+    snapshot is valid only when `vpm.gen` is the current vp generation. Frame counter: this title presents out of band
+    (boot_main `rsx_present_frame` -> `rsx_live_draw_present` from the walker), so the front's counter is driven by
+    present itself (front-thread present = drain + one front and one back flip; the replica's flip sink = back flip)
+    plus a correction the back publishes (`g_ld_frames - back flips`); check mode compares `pk->frame` with
+    `g_ld_frames` at every draw. Front clear / flip sinks are stubs that mark the record heavy (no register guessing).
+    `LD_PIPE_SPLIT_TIE` (rsx_pipe_split.h) makes a gate mismatch between rsx_dispatch.c, rsx_live_draw.c and
+    cellGcmSys.c a link error. Mode 2 runs the Lab at ~5 fps (VirtualProtect per draw under Wine); LD_PIPE_TIME's QPC
+    calls per hook inflate "front append" (~7 us/draw in the Lab), so the front cost is taken from the fps A/B.
+    **Review fixes, round 2 (2026-12-08, built and run):** `fetch_attr` takes the register file (`g.rsx` from the
+    front's `fetch_one`, `&LD_BR` from get_pso / ld_vtxdump / the vertex dump), so the front's fetch no longer reads the
+    replica. The a010 world-ready gate (`live_a010_geom_trace`: current_surface + legacy PSO key, both LD_BR, and
+    surface_get may create a surface) runs at the top of `ld_ps_back` in split mode instead of on the front.
+    `sink_flip` counts the back flip itself, before the movie-mode return (which presents nothing), and re-anchors
+    `g_ps_ff_corr` there, so RSX_MOVIE_TRACK flips no longer leave front flips > back flips; the present wrapper
+    counts a back flip only for the walker's own present. Check mode now also guards every RPL_BLIT replay and the
+    walker's out-of-band present (`ld_present_body`, after the drain); `ld_movement_camera_snapshot` reads LD_BR.
+    `rsx_pipe_log.h`: `tail_pub` is a release store / acquire load (`RPL_STORE_REL` / `RPL_LOAD_ACQ`), like `head_pub`.
+    Lab, LD_PIPE_SPLIT=2, 330 s: 0 MISMATCH, leaks 0 over 7.7M checks (poisons now include ~1 per present). Lab fps
+    (one 170 s run each): base 51.0, split build knob off 50.6, LD_PIPE_SPLIT=1 42.6 (same as the first A/B). Not
+    exercised: blits (0 in the Lab) and a movie with RSX_MOVIE_TRACK=1.
+
+63. **LD_PIPE_SPLIT step 3: the draw's inputs belong to the packet, the rings to the back (2026-12-08, built and run;
+    still inline, one thread).** Everything is still inside `LD_PIPE_SPLIT_BUILD`. With the gate off, the only change
+    is that the index writers read an `ld_topo` snapshot of dc (`write_topology_indices` takes it at the call), which
+    does the same thing. Pure helpers are in `libs/video/rsx_pipe_own.h` (tags, the pool step, the deferred-free
+    ring).
+    - **Tags and retire.** A packet's tag is its seq + 1, but `rpo_tag_next` skips 0 at the 2^32 wrap. Tag 0 is the
+      "no packet" value and always counts as retired, so a packet tagged 0 (about every 8 h at Lab rates) would
+      have had its gather set and every free deferred behind it released at once, with packets still queued
+      (review fix). After `ld_ps_back` returns, the back publishes `g_ps_retired` (a release store). Front memory
+      that a packet names is reused only once that tag is retired.
+    - **Gather sets.** The fetch writes its output into one of `LD_PIPE_GSETS` sets (default 8, always at least
+      lag + 2): compact vertices, refs, cuts, linear indices, the remap and the sparse blocks. `ld_ps_gs_take`
+      swaps dc's buffers for the next set at every draw, before the fetch. If that set's last tag is not retired,
+      it drains first (step 4: wait). `vertex_data`, the `ld_topo` snapshot and the VJOB refs point into the set,
+      so there is no copy at the seam.
+    - **VJOB.** The front decides the "not what was built" fallback, decoding on the front when needed. The job
+      (rsx_vjob up to nslots, then the ranges) travels as a variable tail of the DRAW record. `ld_ps_vj_emit`
+      allocates the recorder arena, copies the guest bytes and emits, all on the back, because the recorder's
+      producer side belongs to whichever thread records. When the arena declines, the back decodes from a copy
+      of the same guest bytes with the recorder's decoder. `dec_fail` is in the packet.
+    - **Vertex cache.** In split mode `ld_vc_free` does not release. It pushes {heap pointer or GPU-arena slot}
+      tagged with the last staged packet, and the back releases it at that retire (`ld_vca_release` then reads
+      `g.fence_value` on the back, where it belongs).
+    - **GPU arena hand-off (review fix).** In split mode `g_vca_pend` is SPSC: the back's `ld_vca_release` only
+      appends (entries + `g_vca_ph`, release store). If the ring is full it leaks the block and counts it
+      ("arena back leaks"); it no longer calls `ld_vca_reclaim`. The front's `ld_vca_reclaim` (from `ld_vca_alloc`)
+      is the only writer of `g_vca_pt`, the free lists and the bump. Before, a back release on a full ring
+      reclaimed, which made both sides consumers of `g_vca_pt` and writers (realloc) of the free lists.
+    - **Rings.** The ring cursors and mappings (vb/ib/cb/ps_cb, srv/sampler ring used), the VJOB orphan
+      (`g.ps_orph`) and the replica (`g.ps_brsx` = `g_brsx`) live in a page-aligned back block of `g`. The orphan
+      step (`ldr_vjo_resolve`) runs at the top of the back. Only draws take ring bytes, so this is the same.
+    - **What the back reads from the packet.** `crit_verts`, `n_source_refs` and `linear` come from the packet
+      (`LD_PKDC`), and so do the indices (`ld_topo_write`). The back reads nothing in dc.
+    - **Forced off.** LD_TRACE_PSO, LD_FORCE_VA, LD_IA_FIXED_CHECK, LD_VJOB=2 and RSX_VERTEX_MODE other than C
+      turn the split off.
+    - **No more drain after every header.** The head is published and the inline back runs only at a flush
+      point: a DRAW record (when more than `LD_PIPE_LAG` draws wait, default 0), a clear or flip record, a
+      barrier, a blit, the present, seeds, `rsx_live_draw_flush`, a full ring, a full deferred list, or shutdown.
+      `rsx_live_draw_shutdown` calls `ld_ps_shutdown` first, while the device is alive.
+    - **Mid-front drains.** A drain from inside the front's own run (full ring, full deferred list, gather-set
+      wait) drops the front's vp memo (`vpm.valid = 0`). Both sides count in the one TLS vp generation, so
+      without this the front could take the back's just-installed memo for its own program. This was latent in
+      step 2's make_room.
+    - **Present.** The walker's out-of-band present is an ordered `RPL_PRESENT` record (`ld_ps_run_present`).
+      The front counts its flip, logs the record and syncs. Step 4 must publish and wake here instead, and report
+      flip completion (`cellGcm_flip_exec_complete`, called by the ticker after `rsx_present_frame`) at the back's
+      retire of the record.
+    - **Check mode (LD_PIPE_SPLIT=2) guards both ways.**
+      - Side 0 is the front-owned g.rsx plus dc (dc is now page-aligned, `g_ps_dcw`), guarded while the back runs
+        a draw, blit, clear/flip or present.
+      - Side 1 is g's back block, guarded while the front runs: it is open only inside the drain or back work
+        (`ld_ps_back_enter/leave`).
+      - A per-draw hash of the front-owned bytes the back will read (vertex bytes, host indices or the topo
+        arrays, VJOB refs) is taken at the seam and again when the back starts the draw ("owned-bytes bad").
+      - The gather-set generation is checked at the back.
+      - Draws bound in place in the GPU arena (`vca_vb`, not hashed: write-combined) record their block's
+        generation (`g_vca_gen`, per 256-byte granule, bumped at alloc and at release) at the seam; the back checks
+        it is unchanged ("arena checks"; a change counts as owned-bytes bad). `LD_PIPE_VCA_TEST=n` bumps one
+        block's generation at the first arena draw from draw n on, to show the check reports it.
+      - With LD_PIPE_LAG the register compare uses a snapshot of g.rsx taken at the seam, and the flip count is
+        compared as of the seam.
+      - LD_PIPE_LEAK_TEST=n now plants a front read of g.vb_used as well as the back read of g.rsx. Both were
+        reported in the Lab (`the FRONT reads g.<back block>+0x00010 (vb_used)`, `draw reads g.rsx+0x00200 (regs)`).
+    - **Unit tests.**
+      - `tests/test_pipe_own.c` runs a front with a back that lags by a random amount, gather sets and deferred
+        frees, and tags across the 2^32 wrap. It passes. After the review it also checks each release against the
+        queue position at its push (not only by tag) and runs the wrap inside a deep queue; with the old
+        `++last_tag` it fails there ("release of free 20 with 2 packets staged before it still queued"). With
+        the wait rule or the tag compare mutated, it fails with over 200k failures.
+      - `tests/test_pipe_log.c` adds a flush-point mode: the replay runs only at a DRAW or a randomly inserted
+        PRESENT. The replica equals the front at each of them and the presents land in order.
+      - Both pass with clang-20 and gcc, gate 0 and 1.
+    - **Lab results** (port/pipe_work/step3.res).
+      - LD_PIPE_SPLIT=2, 330 s: 0 MISMATCH, leaks 0, 4.4M checked draws, about 2730 VJOB packets per frame,
+        about 4.8 fps (side-1 toggles at every drain).
+      - LD_PIPE_LAG=16 + LD_VCACHE=1, 170 s: 0 MISMATCH, 1.33M checks, 1.18M deferred frees, owned-bytes bad 0.
+      - LD_PIPE_LAG=16 with VJOB, 170 s: 0 MISMATCH, 1.36M checks.
+    - **Fps and pacing, 3 x 170 s each** (pace.py, skip 10 s):
+
+      | Build | Avg fps | Median frame | p95 | p99 | 1% low | Frames >25 ms per run | Frames >33 ms per run |
+      |---|---|---|---|---|---|---|---|
+      | base3 | 50.5 / 50.2 / 49.5 | 19.6-19.7 ms | 22.3-23.3 | 23.8-25.7 | 41 / 30 / 22 | 5 / 20 / 32 | 0 / 4 / 2 |
+      | LD_PIPE_SPLIT=1 | 42.3 / 41.7 / 41.9 | 23.6-23.7 ms | 25.5-26.5 | 26.6-29.1 | 37 / 26 / 29 | 190-294 | 0-2 |
+      | knob off | 50.3 / 50.5 / 49.0 | 19.5-19.9 ms | | | | | |
+
+      The inline penalty is unchanged from step 2 (42.6). Dropping the per-header drain did not show up in inline
+      fps. The replay work is still there, and the front gained the per-draw set swap, the topo snapshot and the
+      VJOB tail copy (about 1 KB per draw).
+    - **Not exercised:** blits (0 in the Lab), the back's arena-full decode (`arena 0`), the gather-set wait and
+      the full deferred list (0 each), and movie mode.
+    - **Review fixes run** (port/pipe_work/chk4.out):
+      - LD_PIPE_SPLIT=2, 330 s: 0 MISMATCH, 4.28M checked draws, owned-bytes bad 0. VJOB draws skip the vertex
+        cache, so "arena checks 0" here.
+      - LD_PIPE_SPLIT=2 LD_PIPE_LAG=16 LD_VCACHE=1, 170 s: 0 MISMATCH, 1.30M checks, 1.15M deferred frees,
+        1.22M arena checks, owned-bytes bad 0, arena back leaks 0.
+      - LD_PIPE_VCA_TEST=200000 with LD_VCACHE=1: exactly one report ("GPU vertex-cache arena block +0x1596600
+        released or reused before the retire: generation 27 at the seam, 28 now"), so the check works.
+      - LD_PIPE_SPLIT=1, 170 s: 41.7 fps, median 23.8 ms, p95 26.2, p99 28.7, 1% low 28.8 fps, 307 frames >25 ms,
+        1 >33 ms. That is the same as step 3's 41.7-42.3. Base in the same session: 48.9 fps, median 19.9 ms, p95
+        24.0, p99 27.5, 1% low 21.3, 58 >25 ms, 4 >33 ms (a slow first window; one run only).
+    - **Left for step 4:** guest memory the back still reads (textures, fragment programs, VJOB source ranges)
+      must not be overwritten before retire. Also open: the racy g_vj / g_ld_stats counters, `rsx_live_draw_set_movie_mode` from another thread, and publishing the
+      flip/GET/labels at retire.
+
+64. **LD_PIPE_SPLIT step 4: the back on its own thread (2026-12-08, built and run; nothing committed).** Still all
+    inside `LD_PIPE_SPLIT_BUILD`; the default build's code is unchanged (its rsx_live_draw / cellGcmSys / rsx_commands
+    objects disassemble identically to step 3's except `__LINE__` constants). Knob: LD_PIPE_SPLIT=3 = threaded,
+    4 = threaded + check; 1 / 2 (inline / inline check) as before.
+    - **Threads.** `rsx_live_draw_init` (on boot_main's vblank ticker, the walker) starts `ld_ps_back_thread`, named
+      "rsx back"; the walker is renamed "rsx front" (the present used to name its thread "rsx render", which is now the
+      back). The ring of step 2/3 is the SPSC queue. The back runs records in order (`ld_ps_run_rec`, split out of
+      the inline drain) and publishes `g_ps_retired` per draw.
+    - **Publish per draw, never per header.** The front publishes its head after every DRAW record without a fence
+      (`ld_ps_kick_lazy`: it only loads the back's `sleeping` flag), and with a full fence + wake
+      (`ld_ps_kick`) at the points after which nothing may follow: the end of a walker pass
+      (`rsx_live_draw_ps_pass_end`, called by `cellGcm_rsx_process_fifo`), a present, a clear / flip record, any
+      front wait. FENCE records are not kicked one by one (6.8k a frame).
+    - **Waits** (`rsx_pipe_thr.h`): both sides spin for LD_PIPE_SPIN_US (default 50, calibrated to pause rounds), then
+      park on an auto-reset event (Dekker: `sleeping` exchange, re-check, block; the other side publishes, fences,
+      loads `sleeping`). The front waits only for: the window (more than LD_PIPE_WINDOW draws staged and not
+      retired, default 128, max 518: until 3/4 are left), a gather set still named (LD_PIPE_GSETS is raised to
+      window + 2, so never in practice), a full ring, a full deferred-free list, and "back idle" (`ld_ps_sync`):
+      `rsx_live_draw_ps_barrier` (the walker is about to write guest memory: NV308A inline words, NV3089 / NV0039
+      copies; 0.1 a frame in the Lab), shutdown, and a flip marker while the previous flip's DONE is still queued.
+    - **Guest-visible writes at the back's retire** (`rsx_live_draw_ps_defer(fn, a, b, c, d)`: a FENCE record the back
+      runs when it reaches it, i.e. after every draw logged before it has retired; 0 = not threaded / not the walker
+      thread, the caller writes at once as before): NV406E semaphore releases and the GET written with them, every
+      other GET write of the walker (JUMPs, every 256 headers, pass end; all of them, so GET never goes backwards),
+      the reference queue (`GCM_REF_PUSH`; the back pushes under `s_ref_pub_lock`), GET_REPORT writes (main and local
+      memory), the resync path's label replays (cellGcmSys.c `GCM_GW32`), NV4097 back-end / texture label releases
+      and NOTIFY writes (rsx_commands.c `RSX_GW32`). The flip's DONE: `cellGcm_flip_exec_complete` (ticker = walker
+      thread) queues `gcm_ps_flip_complete` behind the RPL_PRESENT it follows and marks `s_flip_back_pend`; until it
+      has run the ticker completes nothing more, a tick holds off, and the walker waits ("back idle") before it
+      executes the next flip marker or write-head flip, so a completion only ever takes the flip its own present
+      showed. LD_PIPE_EARLY=1 (diagnostic, unsafe) writes everything but the DONE at once again.
+    - **Other entry points.** Seeds of the replica and `rsx_live_draw_flush` reach the back as ordered records (RPL_WRITE
+      kinds 2-4, a FENCE); `rsx_live_draw_idle` is a no-op (the back publishes to the recorder when it goes idle: the
+      recorder's producer side is the back's alone); a present from a thread other than the walker is dropped with a
+      line (none in the Lab); `rsx_live_draw_set_display_buffer` (a guest thread, at boot) is unchanged. Resize and
+      device-removed handling live in the present / `ld_flush`, i.e. on the back. Movie mode
+      (`rsx_live_draw_set_movie_mode`, any thread) sets `g_ps_sync_req`: from the next flush point the front waits for
+      the back at every one (inline order). Shutdown waits for the back, stops and joins it before the device goes.
+    - **Forced inline** (3 -> 1, 4 -> 2): any `*_CHECK` environment variable not "0" (LD_PIPE_* aside). Captures, the
+      a010 traces, LD_PSO_DBG (LD_PSO_BAIL), the D3D12 debug layer (RSX_D3D_DEBUG) and movie composite already turn
+      the whole split off. DRED has no knob: its breadcrumbs are always on, and `ld_dump_dred` runs on the thread that
+      sees the device removed.
+    - **Stall watchdog.** A front wait over 100 ms prints `[pipe] stall: the front has waited N ms for <reason> (in
+      flight, ring use, the record the back runs, tags, presents)`, again at 1, 2, 4 ... s, and once when it ends. In
+      the Lab runs: 0-2 per run, all "back idle" during loading, the back inside a PRESENT (0.1-1 s); no hang.
+    - **Affinity.** LD_PIPE_AFFINITY=1 pins front, back and recorder to physical cores 1, 2, 3 (both SMT siblings,
+      from GetLogicalProcessorInformation; the recorder only if LD_REC_AFFINITY is unset); `=<f>:<b>:<r>` hex masks.
+    - **What profiling found** (perf, both threads, `port/pipe_work/prof4.py`). The first threaded build ran at the base's
+      fps with 30 ms of render CPU a frame (front 15.2 + back 17.0 against 22.3 inline): false sharing. `rpl_ring`'s
+      producer counters, `head`, the consumer's `tail` and both published cursors were on one line, and the consumer
+      read `buf` / `mask` from the producer's line per record; `g_ps_st` was written per header by the front and per
+      record by the back; `g_ps_retired` (per draw) and `g_ps_bk_what` (per record) shared lines with statics the front
+      reads per draw. Now: `rpl_ring` is laid out in cache lines (producer / consumer with its own `buf` / `mask`
+      copies / `head_pub` / `tail_pub`), the consumer re-reads `head_pub` only when it has caught up and stores
+      `tail_pub` lazily (`rpl_pop_lazy`, every 64 records and when idle); the counters are split (`g_ps_st` back,
+      `g_ps_stf` front, summed for the line); back-published values sit in `g_ps_bp` (one line for `retired`, one
+      for the rest; `ff_corr` stored only when it changes); the front reads `g_ps_retired` through a cache
+      (`g_ps_ret_cache`). Then `RPL_WORDSV`: the headers between two publishes go into one record (sub-records
+      { sb | method, count | incr | flags }, kept open until another record or a publish), so the back peeks / pops once
+      per ~17 headers; plain-run words carry RPL_F_PLAIN and the back replays them with `rsx_dispatch_store_run`, as
+      the front stored them. Then the per-draw fence went (lazy kick) and the per-FENCE kick.
+    - **LD_PIPE_SPLIT=4** (threaded check; no guard pages, both threads run): every draw the front hashes, at the seam,
+      the front-owned bytes the back will read (step 3's own-bytes hash, gather-set and arena generations) and the
+      guest bytes it will read (the VJOB source ranges it copies, the fragment program get_pso walks:
+      `ld_ps_gm_hash`); the back recomputes both when it starts the draw. Every LD_PIPE_CHECK_N-th draw (default 16)
+      the front's register file is hashed in 8 regions (regs in 4, seen, vp, constants, scalars + inline bytes) and
+      compared with the replica's at the same draw. Mismatches print "[pipe] MISMATCH ...".
+    - **Unit tests.** `tests/test_pipe_thr.c` (new): the protocol on two pthreads -- a front logging WORDS / DRAW /
+      FENCE records and barriers through a 16 KB ring with window 16 and 12 gather sets, a back replaying with random
+      slow draws; checks replica == front at every draw, no gather set or freed entry reused before its retire, fences
+      in order after the draws before them, barriers see everything done, no lost wake (`late` = 0), no hang. Passes
+      with clang-20 and gcc; fails with the gather-set wait removed (9471 failures) or the back's front kick removed
+      (2856 lost wakes); dropping the kick's fence did not show on this x86 (the race window is too small to hit).
+      `tests/test_pipe_log.c` adds the three policies with RPL_WORDSV records (plain stretches through store_run on
+      both sides); a mutant whose publish does not close the open record hangs. test_pipe_own unchanged, passes.
+    - **Checks** (port/pipe_work/step4.res).
+      - LD_PIPE_SPLIT=4, 330 s Lab: 0 MISMATCH over 33.7M draws (front-owned bytes, gather-set / arena generations,
+        13.4 MB a frame of guest bytes: VJOB ranges + fragment programs), 2.1M register-region compares, 0 bad; 44 fps.
+      - The same with LD_PIPE_EARLY=1, 170 s: 3.1M "guest bytes changed" -- with labels / GET written when the walker
+        passes them, the game reuses VJOB source memory before the back has copied it. So the check sees the hazard,
+        and publishing at retire is what prevents it (0 with it). Register regions and owned bytes stayed 0.
+      - LD_PIPE_SPLIT=2 (inline check, full memcmp per draw) with RPL_WORDSV + the plain store_run replay, 170 s:
+        0 MISMATCH over 1.6M checks, replay_short 0.
+    - **Fps and pacing** (split6 = the final tree; 170 s Lab runs, pace.py from 10 s into the 50 s window; CPU from /proc
+      per thread, ms per frame):
+
+      | Build | Avg fps | Median | p95 | p99 | 1% low | >25 ms | >33 ms | worst | render CPU ms/f |
+      |---|---|---|---|---|---|---|---|---|---|
+      | base4 #1-3 | 49.0 / 49.6 / 50.4 | 20.1 / 19.8 / 19.5 | 23.7 / 23.4 / 23.0 | 25.7 / 26.2 / 25.8 | 28 / 31 / 33 | 34 / 40 / 34 | 3 / 3 / 3 | 120 / 104 / 71 | render 18.5-19.0, rec 17.7-18.2 |
+      | LD_PIPE_SPLIT=3 #1-3 | 52.7 / 52.7 / 51.7 | 18.3 / 18.3 / 18.5 | 24.0 / 24.1 / 24.1 | 25.9 / 25.9 / 25.7 | 28 / 34 / 18 | 38 / 45 / 48 | 3 / 2 / 3 | 124 / 60 / 539 | front 12.8-13.0, back 14.2-14.5, rec 14.1-14.4 |
+      | =3 + LD_PIPE_AFFINITY=1 | 51.3 | 18.7 | 24.6 | 26.4 | 17 | 70 | 5 | 330 | front 12.6, back 13.7, rec 13.8 |
+      | =3 + LD_REC_SPIN_US=20 | 53.0 | 18.3 | 23.9 | 25.2 | 34 | 28 | 1 | 93 | front 12.9, back 14.3, rec 12.4 |
+
+      Earlier single runs on intermediate builds: window 32 / 64 / 128 / 512 gave 52.1 / 52.7 / 52.5 / 51.7 (noise);
+      LD_PIPE_EARLY=1 52.7 against 52.5 (publishing at retire costs nothing measurable); affinity 49.3 (split4).
+    - **Soak, 400 s** (logged 110-390 s): LD_PIPE_SPLIT=3 52.4 fps, median 18.5 ms, p95 24.0, p99 25.5, 254 frames
+      >25 ms, 5 >33 ms, reached frame 21952, no hang; 4 stall reports, all the back inside a PRESENT for 100-600 ms
+      while the front waited on the window. The default build on the same route: 50.0 fps, median 19.7, p95 23.2,
+      p99 25.8, 231 >25 ms, 15 >33 ms. Longest frames: threaded 628 / 231 / 168 / 127 / 125 ms, default 491 / 186 /
+      114 ms -- the same rare long present exists without the thread (not found yet: it is after Present returned).
+    - **Verdict.** Threaded, the median frame is 1.2-1.7 ms shorter (about +3 fps, +5%); p95 0.5-1 ms longer; p99,
+      >33 ms frames and the 1% lows about the same. That is under the spec's 1.5 ms abort line on the average and at it
+      on the median. The render work is now split (front 12.9 + back 14.3 ms CPU against 18.7 on one thread), but
+      neither thread is the limit any more: the front is busy ~70% (it waits ~2 ms a frame on the window and ~3.5 ms for
+      commands), the back ~75%, the recorder ~74%. What remains serial is the frame loop: the game waits for the flip's
+      DONE (exec -> DONE 1.5 ms threaded against 0.6 inline: the back's backlog at the flip plus the present) before
+      it builds the next frame, and the front then waits for its commands. The machine is also full: the process uses
+      ~10 of 16 logical CPUs (SPURS threads ~6.5 of them), so the three render threads share cores with SMT siblings;
+      pinning them (LD_PIPE_AFFINITY) made it worse. Not committed; LD_PIPE_SPLIT stays off by default.
+    - **Review fixes (split7 / base5).** (1) The flip DONE that `cellGcm_flip_exec_complete` queues after the present
+      (boot_main present_pending, the loop bottom: outside a walker pass) is now published and the back woken at once
+      (`rsx_live_draw_ps_pass_end` after the defer). Before, it waited for the walker's next pass, up to one idle period
+      (4 ms) or tick, while the game waited on DONE. (2) The other flip completions are ordered behind the back too:
+      every change of `s_fifo_flips_reached` and the write-head flip's `s_flip_direct_pending` reach
+      `s_fifo_flips_retired` through the log (`gcm_flips_reached_pub`), and `gcm_flip_executed_take` takes from that.
+      So a tick completion (plain VSYNC) takes only a flip whose frame the back has retired. The completion at execution
+      (HSYNC modes 2/3, VSYNC-immediate with GCM_FLIP_DONE_AT_PRESENT=0) is a FENCE as well, stamped with the request
+      seq it answered. (3) Movie mode: the back holds `g_ps_mv_lock` while it runs records (taken at a burst's start,
+      dropped when idle). `rsx_live_draw_set_movie_mode` and `rsx_live_draw_present_rgba` take the lock after
+      `g_ld_access_lock`, so a host present never overlaps a queued draw or present. (4) GET: deferred walker GETs
+      carry a generation. The direct writers (`cellGcm_syscall_set_fifo`'s FIFO reset and the init paths,
+      `gcm_get_direct`) start a new one, and the back drops a stale GET (check and write are one step under `s_get_lk`).
+      (5) Shutdown: the final sync gives up after 10 s, and the join after 5 s. If the back is wedged, nothing it may
+      touch is freed and `rsx_live_draw_shutdown` releases no D3D12 object (left to process exit). In the default build
+      the new names are macros for the old writes, and everything else is under `LD_PIPE_SPLIT_BUILD`. Not checked by
+      disassembly this time. Lab, 170 s each: LD_PIPE_SPLIT=2 0 MISMATCH (1.47M checks); =4 with GCM_FLIP_DONE_AT_PRESENT=0
+      (the at-execution FENCE) and with GCM_FLIP_VSYNC_IMMEDIATE=0 (tick completion) both had 0 guest bytes changed and
+      0 MISMATCH. Pacing (pace.py):
+      LD_PIPE_SPLIT=1 41.2 fps, med 23.9, p95 26.6, p99 29.4, >25 ms 334, >33 ms 4 (as step 3's inline 41.7);
+      =3 52.7 fps, med 18.5, p95 22.9, p99 24.3, 1% low 34.4, >25 ms 8, >33 ms 2, worst 98;
+      base5 50.3 fps, med 19.6, p95 23.2, p99 25.7, 1% low 37.4, >25 ms 32, >33 ms 0, worst 30.
+      One run each: the =3 p95 / >25 ms gain over split6 (24.0 / 38-48) fits fix (1) but is not repeated yet.
+      Not exercised: movie mode, the FIFO reset race, a wedged shutdown.
+    - **Open.** The rare 100-600 ms long present (both builds); the recorder's spin (LD_REC_SPIN_US=20 looked
+      better in one run: 53.0 fps, rec CPU -1.8 ms; not repeated); textures are not hashed by the threaded check (their
+      guest bytes are read by the back too); the walker tests that include cellGcmSys.c (test_gcm_*.c) still lack
+      stubs for rsx_live_draw_ps_* (since step 2); a present from a non-walker thread is dropped while threaded.
+
+65. **LD_PIPE_SPLIT=3 critical path in the Lab (2026-12-08, probes only; nothing committed).** split10.exe (step 4 + probes,
+    all under `LD_PIPE_SPLIT_BUILD`; default build rebuilt: same size as base5, 81 bytes differ = __LINE__/timestamp).
+    - **Probes.** LD_BURN_FRONT_NS / LD_BURN_BACK_NS (spin per draw on the front at ld_ps_stage / the back at
+      ld_ps_run_draw), LD_BURN_REC_NS (per replayed draw on the recorder), with PS3_BURN_FLIP_US (PPU at the flip
+      request), PS3_BURN_DRAIN_US (front at the flip marker), PS3_BURN_JOB_NS/FP (314DE jobs). LD_PIPE_TL=1 (+
+      LD_PRESENT_LOG): timeline notes tf0 (front's first draw of a frame), tfp (front logs the present + window wait),
+      tfw (at the flip marker: walker pass ms and walker idle ms by how the previous pass ended: parked on an SPU hole /
+      acquire / at put / other), fdq (DONE queued), tb0, tbp / tbe (back present, its recorder wait), fdpub (DONE run on
+      the back), fpoll (first not-DONE GetFlipStatus). port/pipe_work/tl.py, tlsum.py, tlcorr.py, sum10.py (Lab-only
+      frames: 2950-3100 draws). LD_PIPE_DONE_FIRST=1 (experiment): the back runs the DONE FENCE before the present it
+      follows. Runs: q10-q13, c10_* .. c13_*.
+    - **Timeline (=3, medians).** frame 18.4 = fdone -> flipreq 0.3 + flipreq -> flipexec 16.2 + flipexec -> DONE 1.4
+      (back backlog 0.75 + present 0.65, of it 0.35 waiting for the recorder). The front's first draw of the next frame
+      comes ~4.1 ms after flipexec; walker pass 14.1 ms/f incl. 1.6 window wait. Walker idle per frame is quantized at
+      4 / 2 / 7 ms: the ticker's idle ceiling (PS3_FIFO_IDLE_US, default 4000) -- nothing kicks the walker when the PPU
+      stores put. Frame variance: 55% from fdone -> first draw, 42% the draw phase, 2% flipexec -> DONE.
+    - **Sensitivity** (2 runs each, Lab fps, base 52.1 / 52.9 / 52.6): back +1.5 ms/f 51.8 / 50.7 (~0.3-0.5);
+      PPU flip +1.5 ms 50.4 / 50.8 (~0.4-0.5); front +1.5 ms/f 52.5 / 52.1 (~0.1); recorder +1.5 ms/f 51.8 / 52.5
+      (~0.1); front +1.5 ms at the marker 52.4 / 52.6 (0 on fps, +0.7 median); 314DE +0.5 us/job 52.6 / 51.6, +1.5 us
+      50.9 (~0.25). LD_PIPE_EARLY=1 53.1 (one valid run; the other stuck in a 50-draw scene): labels / GET at retire
+      cost nothing, and it does not move the DONE. DONE_FIRST: DONE 1.44 -> 0.79 ms after flipexec, fps 52.9 / 51.9 vs
+      52.2 / 52.5 -- the next frame's first draw stays 4.1 ms after flipexec. No single thread or latency sets the frame.
+    - **Idle ceiling.** PS3_FIFO_IDLE_US=250: 52.5 / 52.6 fps, p95 21.1 / 21.6, p99 22.1 / 24.0, >25 ms 3 / 8
+      (base 22.8-23.0 / 24.4-24.8 / 12-20); =1000 53.1, p95 20.9, p99 22.4, >25 ms 7; GCM_TAIL_POLL_US=50 52.3, p95 22.0.
+      The walker's idle at put falls (4.0 -> 0.7-1.3 ms) but moves to parked on SPU holes (0.0 -> 3.0-3.7 ms): the
+      next limit is the Edge geometry jobs filling command-buffer holes. Same fps, tighter pacing. base5 + idle 250: 49.9.
+    - **Re-check (qv1-qv3, split10, v1_* / v3_*).** Same session: =3 53.3 fps, med 18.3, p95 22.9, p99 24.5, >25 ms 11;
+      + PS3_FIFO_IDLE_US=1000 51.8 / 53.1, med 18.8, p95 21.1 / 21.1, p99 22.7 / 22.1, >25 ms 5 / 4 (pacing gain repeats;
+      avg flat, median +0.5). Even polling at 1 ms the first draw is 1.9 ms after fdone: the frame head is an SPU hole, so
+      the idle ceiling is a pacing quantizer, not the fps limit. With idle 1000: back +1.5 ms/f 52.3 (~0: not critical
+      once the gap closes); DONE_FIRST 51.5 / 51.5 (DONE 0.65 after flipexec, first draw 0.7-1.1 after fdone, but the
+      draw phase grows 16.7 -> 17.4: no gain, so the earlier DONE_FIRST test was not masked by the ceiling after all);
+      314DE +1.5 us/job 50.2 (+0.75 ms, ~0.5: the largest lever now); PPU +1.5 ms at flipreq 51.3 (+0.3, and the PPU
+      then never waits on DONE). SPU_DMA_REPEAT_LOG (limit 32): no 314DE label-0x48..0x4A (ring space) polls in the Lab
+      window in either build, so the deferred labels do not gate the Edge jobs. Verdict: the frame is the game's
+      PPU -> SPU (314DE) production; the render threads have slack. Run-to-run noise ~ +-0.8 fps.
+
+66. **LD_PIPE_SPLIT=3 walker wake (2026-12-08, built and run; nothing committed).** cellGcmSys.c only, all under
+    `LD_PIPE_SPLIT_BUILD` (the default build's cellGcmSys.obj disassembles identically to before; exe same size as base5).
+    - **Knobs.** LD_PIPE_IDLE_US=<us> (default 1000 while the back is a thread, 0 = off; min 100): caps the walker's idle
+      wait in `cellGcm_fifo_kick_wait_us`; a PS3_FIFO_IDLE_US the user set wins. GCM_SPU_KICK=2 (default off): park
+      only -- armed after a pass that parked on a self-JUMP, so an SPU DMA costs the EA test unless it covers the park
+      word; no queued-marker re-poll. LD_PIPE_FLIP_KICK=1 (default off): an in-FIFO flip request kicks the walker while
+      threaded. GCM_STREAM_STATS adds `[gcm-kick] mode, idle cap, SPU DMA fences/s`.
+    - **Mode 2 works as meant:** Lab 1760 data wakes/s = 1760 fences/s (~33 a frame, one per hole), not per DMA.
+      tf0 (first draw after fdone) 1.59 ms against 1.89 with the cap alone and 2.73 at 4000 -- but the draw phase grows
+      (flipreq -> flipexec 16.5-17.0 vs 16.4) and back / front CPU rise ~0.4 ms/f. Under =4 the walker never parks
+      (0 fences/s): it is always behind.
+    - **LD_PIPE_SPLIT=4, 300 s Lab** (split11, mode 2 + cap + flip kick on): 0 MISMATCH, guest bytes changed 0, reg-region
+      bad 0 (1.85M), owned bytes bad 0, 29.6M checks, no stall; 43.5 fps.
+    - **A/B, 3 x 170 s each, interleaved** (sum10 Lab-only frames; port/pipe_work/v4.res):
+
+      | Build | fps | median | p95 | p99 | >25 ms | >33 ms | 1% low (pace.py) |
+      |---|---|---|---|---|---|---|---|
+      | base6 (default) | 49.9 / 50.3 / 50.7 | 19.4-19.5 | 23.0-23.2 | 25.4-26.1 | 36 / 34 / 28 | 4 / 3 / 2 | 20 / 29 / 34 |
+      | =3, all off | 52.3 / 51.5 / 52.3 | 18.5-18.7 | 23.0-23.2 | 24.6-26.2 | 13 / 37 / 22 | 7 / 5 / 3 | 21 / 17 / 31 |
+      | =3, idle cap 1000 only | 53.2 / 52.8 / 53.4 | 18.6-18.8 | 21.0-21.4 | 22.3-23.9 | 1 / 7 / 5 | 0 / 2 / 1 | 43 / 27 / 38 |
+      | =3, cap + kick 2 + flip kick | 52.7 / 52.9 / 52.5 | 18.9-19.0 | 20.9-21.4 | 22.0-24.7 | 2 / 12 / 13 | 2 / 1 / 4 | 35 / 34 / 27 |
+
+      The cap keeps the p95 gain (23.1 -> 21.2) and cuts >25 ms frames 24 -> 4 a run, fps +0.8 (noise level), median
+      +0.15. **Caveats (review, NOTES 67):** the gain is the existing PS3_FIFO_IDLE_US ceiling, not new code --
+      c13_idle1000 (split10 + PS3_FIFO_IDLE_US=1000) already gave 53.1 fps, p95 20.9, p99 22.4, >25 ms 7, and
+      LD_PIPE_IDLE_US only makes it the threaded default (base5 + idle 250 did not gain: 49.1, p95 23.3). The arms ran
+      in a fixed order each cycle (base, off, cap, on; not randomized), so drift by cycle position is aliased onto
+      them. The "1% low" column is pace.py over the whole 50 s log (light-scene windows included) and is set by single
+      hitches (worst 274 / 455 / 391 ms in cap2 / off2 / base1): not Lab-only, not robust, not a pacing claim. Only
+      the sum10 columns (p95 / p99 / >25 ms) are Lab-only; those do not overlap between arms. The kicks did not win back the median (+0.3 more) and cost render CPU: off by default. Final default (split12,
+      cap only): 52.9 fps, med 18.9, p95 21.4, p99 23.8, >25 ms 8. The frame stays the game's PPU -> 314DE production.
+    - **Not done:** plan step 3 (skip the 314DE binary copy when resident; the fused copy+compare is ~0.7 us of a ~13 us
+      job cycle and is also the job's identification, and skipping it needs code-dirty tracking of lifted LS stores) and
+      step 4 (lifter dead-store elimination).
+
+67. **LD_PIPE_SPLIT=3 review fixes + final measurement (2026-12-08; nothing committed).** cellGcmSys.c, all under
+    `LD_PIPE_SPLIT_BUILD` (clean-rebuilt base7.exe: same size as base5, 81 bytes differ = __LINE__/timestamp).
+    - **Fixes.** (1) GCM_SPU_KICK=2 lost wakeup: arming happens at the end of the pass, so a DMA that patched the park
+      word between the walker's read and the arm found armed == 0. The wait now re-reads the park word after
+      publishing "waiting" (fenced) and skips the sleep if it changed: ~250 such wakes/s in the Lab (5 a frame).
+      (2) After a jump-park resync, mode 2 armed on the word at put: arm 2 only while get is still on the parked word.
+      (3) LD_PIPE_IDLE_US: PS3_FIFO_IDLE_US turns the cap off only when boot_main honours it (number >= 50); a
+      malformed LD_PIPE_IDLE_US keeps 1000; `[gcm] threaded walker idle cap N us (why)` / `off (why)` printed once.
+      (4) `[gcm-kick]` prints the cap in effect ("off" when not threaded / off) plus park re-read wakes/s.
+      (5) While the cap is on, waits >= 1000 us take the high-resolution timer (the ms path truncated 1000..1999 to
+      1 ms). Checked: PS3_FIFO_IDLE_US=10 -> boot_main 4000, cap "1000 us (default)".
+    - **Knob sweep (1 run each, Lab-only):** cap 600 / 1000 / 1500: 52.9 / 53.1 / 53.0 fps, p95 20.9 / 21.0 / 21.4 --
+      flat. Fixed kick 2: 53.2 / 52.8, p95 20.8 / 21.2, >25 ms 1 / 2, but back / rec / front +1.0 ms/f CPU. Kept
+      defaults (cap 1000, kicks off).
+    - **Final A/B** (port/pipe_work/g.res; base7 vs split13 =3, 5 pairs with randomized order + 2 pairs without the
+      /proc snapshots; 7 valid each, sum10 Lab-only): fps base 48.6-50.5 (mean 49.8), split 51.4-53.1 (mean 52.1,
+      +2.3 / +4.7%); median 19.5-20.1 vs 18.8-19.2; p95 22.4-23.7 vs 21.1-22.0; p99 24.1-26.1 vs 22.4-24.5;
+      >25 ms 29 vs 9 a run; >33 ms 2 vs 4 a run. CPU ms/f: base render 18.7 + rec 17.9; split front 13.0 + back 14.6 +
+      rec 14.3 (render total 36.6 -> 41.9), ppu main 8.0 -> 8.3; ~9.2 -> 9.9 logical CPUs busy. The 100-700 ms
+      hitches at ~125 s and ~155 s of the Lab route appear in both builds, with or without the snapshots.
+    - **Soak** (=3, 400 s, 290 s logged): 53.6 fps, med 18.7, p95 20.7, p99 21.5, >25 ms 1, >33 ms 0, worst 26 ms,
+      0 pipe stalls, 0 MISMATCH. **New Game opening** (present interval 0, over the 230 s both reached): base 56.5 fps,
+      p95 23.1, p99 26.3, >25 ms 210, >33 ms 18, >100 ms 6, worst 808; split 56.7, p95 23.1, p99 24.9, >25 ms 112,
+      >33 ms 24, >100 ms 8, worst 516; split logged 6 `[pipe] stall` (front waited 100-490 ms for the window / back).
+    - **Hangs this session (KDE baloo indexer was busy throughout):** base 3 of 10 runs (Lab g_b2 at frame 6103, both
+      New Game runs at 230 / 255 s), all on sys_lwcond_wait; split 1 of 9 (g_s3, loading, frame 3501: right after
+      `FIFO resync (jump-park)` -- a 314DE hole outlived the 50 ms GCM_PARK_GRACE_MS -- then cellGcmGetFlipStatus).
+      Neither is new code; the jump-park one needs a look before =3 goes default.
+
 ## Next steps
 
 1. On a PC without the power problem: rebuild with the recipe above. Lift the 29 KB job (re-dump it). Then see whether
